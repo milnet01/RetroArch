@@ -68,13 +68,12 @@ settings->bools.cheevos_enable
 ```
 
 `cheevos_playlist_marker` is a new boolean setting ("Show Achievements in
-Playlists") in the Achievements settings group, added the way
-`cheevos_badges_enable` is, in each file
-`grep -rl -e cheevos_badges_enable -e CHEEVOS_BADGES_ENABLE --include='*.[ch]' .`
-lists, except `cheevos/cheevos.c`, which only reads it, and the translations
-under `intl/` other than `msg_hash_us.h` and `msg_hash_lbl.h`. The default is
-`true` in both `configuration.c`'s `SETTING_BOOL` and `menu/menu_setting.c`'s
-`CONFIG_BOOL`. Everything is under `#ifdef HAVE_CHEEVOS`.
+Playlists") in the Achievements settings group: an `S_BOOL` row in
+`settings/settings_def_cheevos.h` (default `true`), its `settings_t` field in
+`configuration.h`, its rows in `msg_hash_lbl_str.h`, the sublabel map in
+`menu/cbs/menu_cbs_sublabel.c`, the Achievements list in
+`menu/menu_displaylist.c`, and `tools/settings_table.reference`.
+Everything is under `#ifdef HAVE_CHEEVOS`.
 
 A password without a token (never logged in) does not activate it: the
 feature does not log in. The token appears after the first game load logs in.
@@ -97,8 +96,9 @@ The `rc_client` and its login are not used or touched.
 
 A console's set is fetched when an entry of that console needs it and the
 stored set is missing or older than 7 days. A failed fetch is retried no
-sooner than 10 minutes later. A progress response that reports an invalid
-token stops the feature until `cheevos_token` changes.
+sooner than 10 minutes later. A progress response that refuses the token
+stops the feature until `cheevos_token` changes; rcheevos reads no error code
+for this request, so the refusal is the server's HTTP 401.
 
 ### 4.3 The console of an entry
 
@@ -123,7 +123,7 @@ twice: on the archive path, and on the member as §4.4 reads it.
 The fingerprint must be the one a game load computes (INV-1).
 
 - Each hash uses its own `rc_hash_iterator_t` with its own `callbacks`
-  (file reader on `filestream_*` except for `.rvz`, CD reader matching
+  (file reader on `intfstream_*` except for the disc formats below, CD reader matching
   `rc_hash_handle_cd_open_track`). The global hooks
   `rc_hash_reset_cdreader_hooks` installs are not changed.
 - **Arcade** (console `RC_CONSOLE_ARCADE`): path only. rcheevos hashes the file
@@ -138,10 +138,11 @@ The fingerprint must be the one a game load computes (INV-1).
   `retro_system_info` sets `block_extract` is given the archive itself, which
   the load hashes as an arcade file name; the member hash does not match it
   (§6). A member larger than 64 MiB is not read; the entry stays unmarked.
-- **`.rvz`**, under `HAVE_CHEEVOS_RVZ` as in `rcheevos_load`: the console
-  comes from `rcheevos_rvz_get_console_id`, and the iterator's file reader is
-  the `rcheevos_rvz_*` functions (`cheevos/cheevos_rvz.h`). An unknown console
-  leaves the entry unmarked.
+- **`.rvz`, `.wia`, `.ciso`**: `rcheevos_hash_set_callbacks` (`cheevos/cheevos.c`)
+  sets one iterator's readers as `rcheevos_load` sets the global ones, and
+  returns the console the image's header names, which the load passes on; the
+  entry is hashed for that console alone. A header naming no console is
+  hashed as any other file, as the load does.
 - `.m3u`, `.cue`, `.chd`: the iterator's own handling.
 
 ### 4.5 Cache files
@@ -194,6 +195,10 @@ per visible entry per frame:
 ```c
 /* cheevos/cheevos_playlist.h, HAVE_CHEEVOS only */
 bool rcheevos_playlist_entry_has_achievements(const char *content_path);
+/* for menu drivers: an entry of the cached playlist, by menu entry */
+bool rcheevos_playlist_menu_entry_marked(unsigned type, size_t entry_idx);
+const char *rcheevos_playlist_menu_entry_label(unsigned type,
+      size_t entry_idx, const char *label, char *s, size_t len);
 ```
 
 - **Ozone** (`ozone_draw_entries`) and **XMB** (`xmb_draw_items`): draw
@@ -202,15 +207,18 @@ bool rcheevos_playlist_entry_has_achievements(const char *content_path);
 - **RGUI** (`rgui_render`) and **MaterialUI** (`materialui_render_menu_list`):
   append a text marker to the drawn label (the string is a `msg_hash` value).
 
-The marker appears on the next frame after results are published. No menu
-list rebuild is requested, so the cursor never moves (RETR-0082).
+The marker appears on the next frame after results are published in Ozone,
+XMB and MaterialUI. RGUI draws only on a change, so the task's completion
+callback marks its framebuffer dirty: RGUI shows the markers when the scan
+ends. No menu list rebuild is requested, so the cursor never moves
+(RETR-0082).
 
 ## 5. Invariants
 
 - **INV-1** — The hash recorded for an entry equals the hash
   `rc_client_begin_identify_and_load_game` computes when that entry is loaded
   with the playlist's core, unless that core blocks archive extraction (§4.4).
-  *Test:* `tests-other/cheevos_playlist/hash_test.c`: a generated Mega Drive
+  *Test:* `samples/cheevos/playlist_marker/hash_test.c`: a generated Mega Drive
   image zipped as `game.zip`, in a playlist named
   `Sega - Mega Drive - Genesis`; the recorded hash must equal
   `rc_hash_generate(RC_CONSOLE_MEGA_DRIVE)` of the unzipped bytes. The fixture
@@ -222,7 +230,7 @@ list rebuild is requested, so the cursor never moves (RETR-0082).
 
 - **INV-2** — An entry is marked if and only if one of its hashes is in its
   console's hash library *and* that game's `num_achievements` is above 0.
-  *Test:* `tests-other/cheevos_playlist/marked_set_test.c`, fed canned hash
+  *Test:* `samples/cheevos/playlist_marker/marked_set_test.c`, fed canned hash
   library and progress responses: game A (5 achievements) in both, and game B
   in the hash library only, absent from progress as the server sends it; one
   hash each. A's hash is marked and B's is not. The fixture isolates the
@@ -274,7 +282,7 @@ list rebuild is requested, so the cursor never moves (RETR-0082).
 
 - **INV-9** — A cache file that is truncated, malformed, of another `version`
   or of another `user` is ignored and rebuilt, without a crash.
-  *Test:* `tests-other/cheevos_playlist/cache_test.c` feeds each kind of bad
+  *Test:* `samples/cheevos/playlist_marker/cache_test.c` feeds each kind of bad
   file; each loads as empty, and the next save writes a valid file.
   *Breaks when:* the reader trusts field types or lengths from the file.
 
@@ -299,7 +307,7 @@ paths.
 
 ## 7. Tests
 
-- `tests-other/cheevos_playlist/` (new): `hash_test.c` (INV-1),
+- `samples/cheevos/playlist_marker/` (new): `hash_test.c` (INV-1),
   `marked_set_test.c` (INV-2), `cache_test.c` (INV-9). They compile
   `cheevos/cheevos_playlist.c` with the vendored rcheevos and libretro-common,
   stubbing the task and HTTP layers. Each must be seen failing against a copy
@@ -345,18 +353,18 @@ paths.
 
 | Rule | What catches a breach |
 |------|----------------------|
-| INV-1 | `tests-other/cheevos_playlist/hash_test.c` (Mega Drive zip only; other consoles' rules are not exercised) |
-| INV-2 | `tests-other/cheevos_playlist/marked_set_test.c` |
+| INV-1 | `samples/cheevos/playlist_marker/hash_test.c` (Mega Drive zip only; other consoles' rules are not exercised) |
+| INV-2 | `samples/cheevos/playlist_marker/marked_set_test.c` |
 | INV-3 | the §5 grep, run by hand |
 | INV-4 | headless run, by hand |
 | INV-5 | headless run, by hand |
 | INV-6 | **nothing** automatic — manual run only |
 | INV-7 | **nothing** automatic — code review and a TSan run by hand |
 | INV-8 | headless run, by hand |
-| INV-9 | `tests-other/cheevos_playlist/cache_test.c` |
+| INV-9 | `samples/cheevos/playlist_marker/cache_test.c` |
 
-None of these is wired into `local-CI.sh`; adding the three unit tests to it
-is part of the build.
+The three unit tests run in `.github/workflows/Linux-samples-gfx.yml`, which
+`local-CI.sh` runs.
 
 ## 11. Cross-doc impact
 

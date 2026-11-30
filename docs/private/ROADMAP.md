@@ -3340,7 +3340,7 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   Kind: fix.
   Source: user-report-2026-11-30.
 
-- 📋 [RETR-0080] **FEATURE — Show in the game list which games have RetroAchievements.**
+- 🚧 [RETR-0080] **FEATURE — Show in the game list which games have RetroAchievements.**
   User choice 2026-11-30: a marker beside the game's name in the
   playlist (recommended option, chosen over the info screen only).
   Needs: an rcheevos hash per playlist entry (the same hash a game load
@@ -3361,6 +3361,16 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   The last loop's 3 fixes (allprogress omits games without sets; every
   entry hashed by rc_hash_iterate as a load does; INV-6 restated) were
   read by no lane: the build is their reader.
+  Built 2026-11-30 as 8b03a43cb4 (local/fixes-2026-09) from the accepted
+  spec; push running the gate. Unit tests
+  hash_test/marked_set_test/cache_test (INV-1/2/9) pass under
+  ASan+UBSan, each seen red with its rule removed; headless runs show
+  INV-4, INV-5, INV-6 (cancelled at 32/300 when a game started), INV-8,
+  and INV-1 against a real load; Xvfb screenshots show the trophy in
+  Ozone and XMB and "[RA]" in RGUI and MaterialUI (MaterialUI has no
+  trophy asset, so text, not the icon this bullet first named). Not run:
+  INV-7 TSan. Spec corrected where the tree differed (loop-log row
+  "impl").
   **Layman:** A trophy marker next to each game that has achievements, so you know before you start it.
   Kind: feature.
   Source: user-request-2026-11-30.
