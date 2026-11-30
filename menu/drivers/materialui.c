@@ -61,6 +61,7 @@
 
 #ifdef HAVE_CHEEVOS
 #include "../../cheevos/cheevos_menu.h"
+#include "../../cheevos/cheevos_playlist.h"
 #endif
 
 /* Defines the 'device independent pixel' base
@@ -5689,6 +5690,9 @@ static void materialui_render_menu_entry_playlist_list(
       unsigned header_height,
       int x_offset)
 {
+#ifdef HAVE_CHEEVOS
+   char marked_label[NAME_MAX_LENGTH];
+#endif
    unsigned video_height = VIDEO_SCALE_H(video_dims);
    bool draw_divider;
    math_matrix_4x4 mymat    = {{ 0.0f }};
@@ -5727,6 +5731,12 @@ static void materialui_render_menu_entry_playlist_list(
       entry_label          = entry->rich_label;
    else
       entry_label          = entry->path;
+#ifdef HAVE_CHEEVOS
+   /* No trophy icon in this menu's assets: a game with achievements
+    * gets a text marker after its name */
+   entry_label = rcheevos_playlist_menu_entry_label(entry->type,
+         entry->entry_idx, entry_label, marked_label, sizeof(marked_label));
+#endif
 
    /* Skip thumbnails for Explore extra items */
    if (mui->flags & MUI_FLAG_IS_EXPLORE_LIST)
@@ -5942,6 +5952,9 @@ static void materialui_render_menu_entry_playlist_dual_icon(
       unsigned header_height,
       int x_offset)
 {
+#ifdef HAVE_CHEEVOS
+   char marked_label[NAME_MAX_LENGTH];
+#endif
    unsigned video_height = VIDEO_SCALE_H(video_dims);
    math_matrix_4x4 mymat    = {{ 0.0f }};
    const char *entry_label = NULL;
@@ -5987,6 +6000,12 @@ static void materialui_render_menu_entry_playlist_dual_icon(
       entry_label          = entry->rich_label;
    else
       entry_label          = entry->path;
+#ifdef HAVE_CHEEVOS
+   /* No trophy icon in this menu's assets: a game with achievements
+    * gets a text marker after its name */
+   entry_label = rcheevos_playlist_menu_entry_label(entry->type,
+         entry->entry_idx, entry_label, marked_label, sizeof(marked_label));
+#endif
 
    /* Draw thumbnails
     * > These go at the top of the entry, with a
@@ -6111,6 +6130,9 @@ static void materialui_render_menu_entry_playlist_desktop(
       unsigned header_height,
       int x_offset)
 {
+#ifdef HAVE_CHEEVOS
+   char marked_label[NAME_MAX_LENGTH];
+#endif
    unsigned video_height = VIDEO_SCALE_H(video_dims);
    const char *entry_label = NULL;
    gfx_display_t *p_disp   = disp_get_ptr();
@@ -6134,6 +6156,12 @@ static void materialui_render_menu_entry_playlist_desktop(
       entry_label          = entry->rich_label;
    else
       entry_label          = entry->path;
+#ifdef HAVE_CHEEVOS
+   /* No trophy icon in this menu's assets: a game with achievements
+    * gets a text marker after its name */
+   entry_label = rcheevos_playlist_menu_entry_label(entry->type,
+         entry->entry_idx, entry_label, marked_label, sizeof(marked_label));
+#endif
 
    /* Draw entry label */
    if (entry_label && *entry_label)

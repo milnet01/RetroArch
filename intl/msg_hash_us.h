@@ -27498,6 +27498,12 @@ MSG_HASH(
    MENU_ENUM_LABEL_VALUE_CHEEVOS_LOCKED_ENTRY,
    "Locked"
    )
+/* Appended to the name of a playlist entry that has achievements, by
+ * menus that cannot draw the trophy icon */
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_CHEEVOS_PLAYLIST_MARKER_TEXT,
+   "[RA]"
+   )
 MSG_HASH(
    MENU_ENUM_LABEL_VALUE_CHEEVOS_UNLOCKED_ENTRY,
    "Unlocked"

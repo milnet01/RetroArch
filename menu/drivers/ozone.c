@@ -67,6 +67,7 @@
 
 #ifdef HAVE_CHEEVOS
 #include "../../cheevos/cheevos_menu.h"
+#include "../../cheevos/cheevos_playlist.h"
 #include <compat/strl.h>
 #endif
 
@@ -7086,6 +7087,48 @@ border_iterate:
             false,
             1.0f,
             false);
+
+#ifdef HAVE_CHEEVOS
+      /* Trophy after the name of a game that has achievements; not on
+       * the outgoing list, whose entries belong to another playlist */
+      if (     !old_list
+            && dispctx
+            && dispctx->draw
+            && rcheevos_playlist_menu_entry_marked(e->type, e->entry_idx))
+      {
+         int trophy_size = ozone->fonts.entries_label.line_height;
+         int label_width = font_driver_get_message_width(
+               ozone->fonts.entries_label.font, rich_label,
+               strlen(rich_label), 1.0f);
+
+         gfx_display_blend_begin(dispctx, userdata);
+         ozone_draw_icon(
+               p_disp,
+               userdata,
+               video_dims,
+               trophy_size,
+               trophy_size,
+               icons_tex[OZONE_ENTRIES_ICONS_TEXTURE_ACHIEVEMENTS],
+               ticker_x_offset
+                     + text_offset
+                     + ozone->dimensions_sidebar_width
+                     + x_offset
+                     + entry_padding
+                     + ozone->dimensions.entry_icon_size
+                     + ozone->dimensions.entry_icon_padding * 2
+                     + (label_width > 0 ? label_width : 0)
+                     + trophy_size / 2,
+               y
+                     + scroll_y
+                     + ozone->dimensions.entry_height / 2
+                     - trophy_size / 2,
+               0.0f,
+               1.0f,
+               ozone->pure_white,
+               mymat);
+         gfx_display_blend_end(dispctx, userdata);
+      }
+#endif
 
       if (menu_show_sublabels && (!menu_current_sel_only || (!cursor_in_sidebar && entry_selected)))
       {

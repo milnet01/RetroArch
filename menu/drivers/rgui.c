@@ -67,6 +67,10 @@
 #include "../../audio/audio_driver.h"
 #endif
 
+#ifdef HAVE_CHEEVOS
+#include "../../cheevos/cheevos_playlist.h"
+#endif
+
 #if defined(GEKKO)
 /* Required for the Wii build, since we have
  * to query the hardware for the actual display
@@ -7247,7 +7251,11 @@ static void rgui_render(void *data, unsigned dims,
       {
          char entry_title_buf[NAME_MAX_LENGTH];
          char type_str_buf[NAME_MAX_LENGTH];
+#ifdef HAVE_CHEEVOS
+         char marked_title_buf[NAME_MAX_LENGTH];
+#endif
          menu_entry_t *entry = &rgui->render_entry;
+         const char *entry_title                     = NULL;
          const char *entry_value                     = NULL;
          size_t entry_title_max_len                  = 0;
          unsigned entry_value_len                    = 0;
@@ -7360,14 +7368,19 @@ static void rgui_render(void *data, unsigned dims,
          }
 
          /* Format entry title string */
+         entry_title = *entry->rich_label ? entry->rich_label : entry->path;
+#ifdef HAVE_CHEEVOS
+         /* RGUI draws no icons: a game with achievements gets a text
+          * marker after its name */
+         entry_title = rcheevos_playlist_menu_entry_label(entry->type,
+               entry->entry_idx, entry_title,
+               marked_title_buf, sizeof(marked_title_buf));
+#endif
          if (use_smooth_ticker)
          {
             ticker_smooth.selected    = entry_selected;
             ticker_smooth.field_width = (unsigned)(entry_title_max_len * rgui->font_width_stride);
-            if (*entry->rich_label)
-               ticker_smooth.src_str  = entry->rich_label;
-            else
-               ticker_smooth.src_str  = entry->path;
+            ticker_smooth.src_str     = entry_title;
             ticker_smooth.dst_str     = entry_title_buf;
             ticker_smooth.dst_str_len = sizeof(entry_title_buf);
             ticker_smooth.x_offset    = &ticker_x_offset;
@@ -7379,10 +7392,7 @@ static void rgui_render(void *data, unsigned dims,
             ticker.s                  = entry_title_buf;
             ticker.s_len              = sizeof(entry_title_buf);
             ticker.len                = entry_title_max_len;
-            if (*entry->rich_label)
-               ticker.str             = entry->rich_label;
-            else
-               ticker.str             = entry->path;
+            ticker.str                = entry_title;
             ticker.selected           = entry_selected;
 
             gfx_animation_ticker(&ticker);

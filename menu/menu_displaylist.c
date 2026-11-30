@@ -48,6 +48,7 @@
 #ifdef HAVE_CHEEVOS
 #include "../cheevos/cheevos.h"
 #include "../cheevos/cheevos_menu.h"
+#include "../cheevos/cheevos_playlist.h"
 #endif
 
 #ifdef HAVE_NETWORKING
@@ -4061,6 +4062,11 @@ static int menu_displaylist_parse_playlist(
 
    if (list_size == 0)
       return 0;
+
+#ifdef HAVE_CHEEVOS
+   /* Marks the entries that have achievements, in the background */
+   rcheevos_playlist_marker_scan(playlist);
+#endif
 
    /* Check whether core name should be added to playlist entries */
    if (    strcmp(menu_driver, "ozone") != 0
@@ -12618,6 +12624,7 @@ unsigned menu_displaylist_build_list(
                {MENU_ENUM_LABEL_CHEEVOS_LEADERBOARDS_ENABLE,                           PARSE_ONLY_STRING_OPTIONS,   false  },
                {MENU_ENUM_LABEL_CHEEVOS_RICHPRESENCE_ENABLE,                           PARSE_ONLY_BOOL,   false  },
                {MENU_ENUM_LABEL_CHEEVOS_BADGES_ENABLE,                                 PARSE_ONLY_BOOL,   false  },
+               {MENU_ENUM_LABEL_CHEEVOS_PLAYLIST_MARKER,                               PARSE_ONLY_BOOL,   false  },
                {MENU_ENUM_LABEL_CHEEVOS_TEST_UNOFFICIAL,                               PARSE_ONLY_BOOL,   false  },
 #ifdef HAVE_AUDIOMIXER
                {MENU_ENUM_LABEL_CHEEVOS_UNLOCK_SOUND_ENABLE,                           PARSE_ONLY_BOOL,   false  },

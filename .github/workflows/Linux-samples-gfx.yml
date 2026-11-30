@@ -3701,6 +3701,25 @@ jobs:
           make clean TARGET=ciso_hash_test.exe
           echo "[pass] ciso_hash_test (ASan + UBSan, and a mingw-w64 build)"
 
+      - name: Build and run playlist_marker tests (ASan + UBSan)
+        shell: bash
+        working-directory: samples/cheevos/playlist_marker
+        run: |
+          set -eu
+          # cheevos/cheevos_playlist.c (RETR-0080): a zipped Mega Drive
+          # image is fingerprinted as its member, as a game load hashes
+          # it (hash_test); only games the progress list gives
+          # achievements are marked (marked_set_test); a bad cache file
+          # loads empty and is rewritten (cache_test).
+          make clean && make SANITIZER=address,undefined
+          pm_dir="$(mktemp -d)"
+          for t in hash_test marked_set_test cache_test; do
+            ASAN_OPTIONS=detect_leaks=1 timeout 60 ./$t "$pm_dir"
+          done
+          rm -rf "${pm_dir:?}"
+          make clean
+          echo "[pass] playlist_marker tests (ASan + UBSan)"
+
       - name: Build and run psp1_gfx_contracts_test (ASan + UBSan)
         shell: bash
         working-directory: samples/gfx/psp1_gfx_contracts

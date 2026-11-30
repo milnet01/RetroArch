@@ -1549,6 +1549,45 @@ static uint32_t rcheevos_rvz_get_console_id(const char* path)
 }
 #endif
 
+/* Sets one iterator's readers as rcheevos_load() sets rc_hash's global
+ * ones for a load, leaving the globals alone, so a background hash
+ * (cheevos_playlist.c) does not race a game load */
+uint32_t rcheevos_hash_set_callbacks(struct rc_hash_callbacks *callbacks,
+      const char *path)
+{
+   uint32_t console_id = RC_CONSOLE_UNKNOWN;
+   const char *ext     = path ? path_get_extension(path) : "";
+
+   rc_hash_get_default_cdreader(&callbacks->cdreader);
+   callbacks->cdreader.open_track_iterator = rc_hash_handle_cd_open_track;
+   callbacks->filereader.open  = rc_hash_handle_file_open;
+   callbacks->filereader.seek  = rc_hash_handle_file_seek;
+   callbacks->filereader.tell  = rc_hash_handle_file_tell;
+   callbacks->filereader.read  = rc_hash_handle_file_read;
+   callbacks->filereader.close = rc_hash_handle_file_close;
+
+#ifdef CHEEVOS_RVZ_READER
+   if (     (string_is_equal_noncase(ext, "rvz")
+            || string_is_equal_noncase(ext, "wia"))
+         && (console_id = rcheevos_rvz_get_console_id(path))
+            != RC_CONSOLE_UNKNOWN)
+   {
+      callbacks->filereader.open  = rcheevos_rvz_open;
+      callbacks->filereader.seek  = rcheevos_rvz_seek;
+      callbacks->filereader.tell  = rcheevos_rvz_tell;
+      callbacks->filereader.read  = rcheevos_rvz_read;
+      callbacks->filereader.close = rcheevos_rvz_close;
+   }
+   else
+#endif
+   if (     string_is_equal_noncase(ext, "ciso")
+         && (console_id = rcheevos_ciso_get_console_id(path))
+            != RC_CONSOLE_UNKNOWN)
+      rcheevos_ciso_get_filereader(&callbacks->filereader);
+
+   return console_id;
+}
+
 static void rc_hash_reset_cdreader_hooks(void)
 {
    struct rc_hash_cdreader cdreader;

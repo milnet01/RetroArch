@@ -31,6 +31,15 @@ S_BOOL(cheevos_badges_enable, CHEEVOS_BADGES_ENABLE,
       "Achievement Badges",
       "Display badges in the Achievement List.")
 #endif
+/* Descriptor and configuration rows are #ifdef HAVE_CHEEVOS; the string
+ * tables always carry this row via the strings pass. */
+#if defined(HAVE_CHEEVOS) || defined(SETTINGS_DEF_STRINGS_PASS)
+S_BOOL(cheevos_playlist_marker, CHEEVOS_PLAYLIST_MARKER,
+      "cheevos_playlist_marker",
+      true, SD_FLAG_NONE, 0, 0,
+      "Show Achievements in Playlists",
+      "Mark the games in a playlist that have achievements. Each game file is checked once in the background; only the console is sent to RetroAchievements, never the games. Needs a login from a game started with achievements on.")
+#endif
 /* Descriptor and configuration rows are #ifdef HAVE_CHEEVOS #ifdef HAVE_AUDIOMIXER; the string
  * tables always carry this row via the strings pass. */
 #if defined(HAVE_CHEEVOS) && defined(HAVE_AUDIOMIXER) || defined(SETTINGS_DEF_STRINGS_PASS)

@@ -158,14 +158,18 @@ uint32_t rcheevos_ciso_get_console_id(const char *path)
    return console_id;
 }
 
+void rcheevos_ciso_get_filereader(struct rc_hash_filereader *filereader)
+{
+   filereader->open  = rcheevos_ciso_open;
+   filereader->seek  = rcheevos_ciso_seek;
+   filereader->tell  = rcheevos_ciso_tell;
+   filereader->read  = rcheevos_ciso_read;
+   filereader->close = rcheevos_ciso_close;
+}
+
 void rcheevos_ciso_filereader_init(void)
 {
    struct rc_hash_filereader filereader;
-
-   filereader.open  = rcheevos_ciso_open;
-   filereader.seek  = rcheevos_ciso_seek;
-   filereader.tell  = rcheevos_ciso_tell;
-   filereader.read  = rcheevos_ciso_read;
-   filereader.close = rcheevos_ciso_close;
+   rcheevos_ciso_get_filereader(&filereader);
    rc_hash_init_custom_filereader(&filereader);
 }

@@ -149,6 +149,13 @@ typedef struct rcheevos_locals_t
 
 rcheevos_locals_t* get_rcheevos_locals(void);
 
+struct rc_hash_callbacks;
+/* Points callbacks at the readers rcheevos_load() hashes path with, and
+ * returns the console a disc image's header names, or
+ * RC_CONSOLE_UNKNOWN. A NULL path sets the default readers only. */
+uint32_t rcheevos_hash_set_callbacks(struct rc_hash_callbacks *callbacks,
+      const char *path);
+
 RETRO_END_DECLS
 
 #endif /* __RARCH_CHEEVOS_LOCALS_H */

@@ -69,6 +69,7 @@
 
 #ifdef HAVE_CHEEVOS
 #include "../../cheevos/cheevos_menu.h"
+#include "../../cheevos/cheevos_playlist.h"
 #endif
 
 /* Force a helper out of line even though it has a single call site.
@@ -5910,6 +5911,46 @@ XMB_NOINLINE static int xmb_draw_item(
                + label_offset,
          1, node->label_alpha * xmb->alpha_list, TEXT_ALIGN_LEFT,
          video_dims, xmb->font);
+
+#ifdef HAVE_CHEEVOS
+   /* Trophy after the name of a game that has achievements */
+   if (rcheevos_playlist_menu_entry_marked(entry.type, entry.entry_idx))
+   {
+      float trophy_size = xmb->font_size;
+      int label_width   = font_driver_get_message_width(xmb->font, tmp,
+            strlen(tmp), 1.0f);
+
+      gfx_display_set_alpha(color, node->label_alpha * xmb->alpha_list);
+      xmb_draw_icon(
+            ctx->userdata,
+            ctx->p_disp,
+            ctx->dispctx,
+            video_dims,
+            shadows_enable,
+            false,
+            (int)trophy_size,
+            (int)trophy_size,
+            GFX_SURFACE_HANDLE(xmb->textures.list[XMB_TEXTURE_ACHIEVEMENTS]),
+            (float)ticker_x_offset
+                  + node->x
+                  + xmb->margins_screen_left
+                  + xmb->icon_spacing_horizontal
+                  - (!show_entry_icons ? xmb->icon_size : 0)
+                  + xmb->margins_label_left
+                  + (label_width > 0 ? label_width : 0)
+                  + trophy_size / 2.0f,
+            xmb->margins_screen_top
+                  + node->y
+                  + label_offset
+                  + trophy_size * 0.2f,
+            node->label_alpha * xmb->alpha_list,
+            0,
+            1,
+            color,
+            xmb->shadow_offset,
+            ctx->mymat);
+   }
+#endif
 
    /* Entry value */
    tmp[0]                       = '\0';

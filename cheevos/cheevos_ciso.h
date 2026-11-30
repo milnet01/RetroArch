@@ -29,6 +29,10 @@ uint32_t rcheevos_ciso_get_console_id(const char *path);
 /* Has rc_hash read files as CISO disc images */
 void rcheevos_ciso_filereader_init(void);
 
+struct rc_hash_filereader;
+/* Fills filereader with the CISO reader, for one rc_hash_iterator */
+void rcheevos_ciso_get_filereader(struct rc_hash_filereader *filereader);
+
 RETRO_END_DECLS
 
 #endif
