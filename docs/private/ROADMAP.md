@@ -1,6 +1,6 @@
 <!-- ants-roadmap-format: 1 -->
 <!-- Generated from the Ants Terminal roadmap store. Edit it with roadmap_log; hand edits are discarded by the next write. -->
-<!-- ants-roadmap-id-high-water: RETR=82 RETR#S=160 -->
+<!-- ants-roadmap-id-high-water: RETR=83 RETR#S=160 -->
 
 # RetroArch Fork — Roadmap
 
@@ -3340,7 +3340,7 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   Kind: fix.
   Source: user-report-2026-11-30.
 
-- 🚧 [RETR-0080] **FEATURE — Show in the game list which games have RetroAchievements.**
+- ✅ [RETR-0080] **FEATURE — Show in the game list which games have RetroAchievements.**
   User choice 2026-11-30: a marker beside the game's name in the
   playlist (recommended option, chosen over the info screen only).
   Needs: an rcheevos hash per playlist entry (the same hash a game load
@@ -3371,6 +3371,12 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   trophy asset, so text, not the icon this bullet first named). Not run:
   INV-7 TSan. Spec corrected where the tree differed (loop-log row
   "impl").
+  Shipped 2026-11-30: 8b03a43cb4 pushed with the gate skipped (user OK):
+  its 6 failing jobs fail identically on cfdae8e296
+  (rgui-media/audio-track-menus pad icon, qt-companion and autoconf
+  QDockWidget, samples-audio discrete_multichannel, pyrowave Xvfb
+  start), see the new CI bullet. Installed as RetroArch/retroarch
+  (previous kept as retroarch.2026-11-30-56d45bd161).
   **Layman:** A trophy marker next to each game that has achievements, so you know before you start it.
   Kind: feature.
   Source: user-request-2026-11-30.
@@ -3438,6 +3444,22 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   **Layman:** Some menus still threw the cursor back to the top (or to the ticked option) when something finished in the background; now every menu keeps its place.
   Kind: fix.
   Source: user-request-2026-11-30.
+
+- 📋 [RETR-0083] **CI — Four gate jobs fail on cfdae8e296 without any change of ours.**
+  Found 2026-11-30 when RETR-0080 touched menu/msg_hash files and the
+  gate selected these jobs; re-run on cfdae8e296, all fail the same:
+  - menu-media rgui-media and audio-track-menus: MaterialUI "Port N
+    Controls' Controllers row has the pad icon" (texture_media_test.h;
+    likely upstream f21d76e5af "Menu: Input icon adjustments").
+  - qt-companion-persist and autoconf-tests: Qt6 qmetatype.h, sizeof
+    incomplete QDockWidget in moc_ui_qt.
+  - samples-audio: discrete_multichannel_test "the main thread ended
+    frames beside it".
+  - pyrowave-frontend-source: "xvfb-run: Xvfb failed to start" under act.
+  Check each against upstream master first; fix only what is ours.
+  **Layman:** Some automatic checks fail even without our changes, so pushes have to skip them until they are fixed.
+  Kind: fix.
+  Source: gate-2026-11-30.
 
 ### 📝 Cold-eyes 2026-07-04
 
