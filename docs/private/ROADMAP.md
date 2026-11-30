@@ -3363,6 +3363,21 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   Info/LAME tag bytes, then tell upstream (test owner) or adapt the
   test there; no local-only change to libretro-common. Blocks every
   gated push from ra-fixes until resolved.
+  2026-11-30, tag bytes confirmed: ffmpeg 9.1 (libavcodec63 9.1, installed
+  2026-11-25; libmp3lame0 4.0 since 2026-10-27, gate green after it)
+  writes the wrong encoder delay into the LAME tag of the MPEG-2 stream.
+  22050 Hz stereo 32k: 60 frames x 576, tag delay 47, padding 651, so
+  34560-47-651 = 33862. Cross-correlating ffmpeg's decode with the
+  source sine: it lags by 529 samples, so the real delay is 576 and the
+  tag should say 576 (576+651 trims to exactly 33333). 44.1 kHz control:
+  tag delay 576, lag 0. Fault is ffmpeg's tag; rmp3 and the test are
+  right. Fixture scripts in scratch r0081/.
+  2026-11-30, user OK: reported upstream as libretro/RetroArch#20208.
+  Gate unblocked in cfdae8e296 (ra-fixes): local-CI.sh's new
+  HOST_KNOWN_FAILS accepts exactly rmp3_gapless_test's three mpeg2_22k
+  checks and nothing else; the gate names the test if it passes again.
+  common-samples-formats FAIL before, PASS after. Close this item and
+  drop the entry once a fixed FFmpeg or upstream test change lands.
   **Layman:** A sound-file test started failing after a system update to the ffmpeg tool, so every push is blocked until it's sorted.
   Kind: investigate.
   Source: gate-failure-2026-11-30.
