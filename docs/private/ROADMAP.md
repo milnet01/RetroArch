@@ -3354,6 +3354,13 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   console's hash->game_id list in one request, no credentials; local
   match only, nothing about the library is sent. Spec in progress:
   docs/private/specs/2026-11-30-playlist-achievements-marker.md.
+  Spec gated 2026-11-30 (review-contract, 2 loops x 2 lanes, cap
+  reached calmly): 10 verified findings, 10 fixed, none deferred.
+  Spec Status: accepted. Loop log:
+  docs/private/reviews/2026-11-30-playlist-achievements-marker-loop-log.md.
+  The last loop's 3 fixes (allprogress omits games without sets; every
+  entry hashed by rc_hash_iterate as a load does; INV-6 restated) were
+  read by no lane: the build is their reader.
   **Layman:** A trophy marker next to each game that has achievements, so you know before you start it.
   Kind: feature.
   Source: user-request-2026-11-30.

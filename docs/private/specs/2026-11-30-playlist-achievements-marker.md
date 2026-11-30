@@ -1,7 +1,7 @@
 <!-- ants-spec-format: 1 -->
 # RETR-0080 — Mark the games in a playlist that have RetroAchievements
 
-**Status:** spec draft (2026-11-30).
+**Status:** accepted (2026-11-30).
 **Kind:** implement.
 **Source:** ROADMAP RETR-0080 (user request 2026-11-30; marker form and timing chosen by the user 2026-11-30).
 **Target:** `local/fixes-2026-09` on the fork; offered upstream once built and used.
@@ -89,7 +89,7 @@ rcheevos request builders and sent with `task_push_http_post_transfer_with_user_
 | Request | Builder | Sends | Returns |
 |---|---|---|---|
 | Hash library | `rc_api_init_fetch_hash_library_request_hosted` | console id | `{hash, game_id}` for the console |
-| All progress | `rc_api_init_fetch_all_user_progress_request_hosted` | console id, username, token | `{game_id, num_achievements, ...}` for every game on the console |
+| All progress | `rc_api_init_fetch_all_user_progress_request_hosted` | console id, username, token | `{game_id, num_achievements, ...}` for every game on the console with published achievements; other games are omitted |
 
 The **marked set** for a console is every hash whose `game_id` has
 `num_achievements > 0` in the progress response. Only the marked set is kept.
@@ -107,10 +107,16 @@ id (e.g. `"Nintendo - Super Nintendo Entertainment System"` →
 `RC_CONSOLE_SUPER_NINTENDO`). The system name is the entry's `db_name` without
 `.lpl`; when that is empty, the playlist's file name without `.lpl`.
 
-- **Mapped:** hash with `rc_hash_generate(hash, console_id, &iter)`: one hash.
-- **Unmapped:** hash with `rc_hash_iterate`, keeping each `(console, hash)`
-  pair it yields. For an archive, iterate twice: on the archive path, and on
-  the member as §4.4 reads it.
+Every entry is hashed as a load hashes it: `rcheevos_load` passes
+`RC_CONSOLE_UNKNOWN` (except for `.rvz`), so rcheevos picks candidate consoles
+from the extension. Call `rc_hash_iterate` until it returns 0, keeping each
+`(console, hash)` pair; a pair's console is `consoles[index - 1]`, as
+`rc_client_begin_identify_and_load_game` reads it. For an archive, iterate
+twice: on the archive path, and on the member as §4.4 reads it.
+
+- **Mapped:** keep only the pairs for the mapped console. An entry whose
+  extension does not list that console keeps none and stays unmarked.
+- **Unmapped:** keep every pair.
 
 ### 4.4 Fingerprinting
 
@@ -175,7 +181,8 @@ task per playlist path; a task already queued for that path is not duplicated
 3. publishes results to the main thread at least every 50 entries and at the
    end.
 
-The task cancels itself when content starts running. It resumes from the
+Before each entry and each request the task checks for running content, and
+cancels itself if there is any. It resumes from the
 cache next time a playlist opens.
 
 ### 4.7 Drawing
@@ -216,9 +223,10 @@ list rebuild is requested, so the cursor never moves (RETR-0082).
 - **INV-2** — An entry is marked if and only if one of its hashes is in its
   console's hash library *and* that game's `num_achievements` is above 0.
   *Test:* `tests-other/cheevos_playlist/marked_set_test.c`, fed canned hash
-  library and progress responses: game A (5 achievements) and game B (0), one
-  hash each; A's hash is marked and B's is not. The fixture isolates the count
-  filter: without it, B is marked.
+  library and progress responses: game A (5 achievements) in both, and game B
+  in the hash library only, absent from progress as the server sends it; one
+  hash each. A's hash is marked and B's is not. The fixture isolates the
+  progress filter: without it, B is marked.
   *Breaks when:* the hash library alone is taken as the marked set.
 
 - **INV-3** — No request carries a content hash, path, file name or title. The
@@ -245,9 +253,11 @@ list rebuild is requested, so the cursor never moves (RETR-0082).
   *Breaks when:* `rcheevos_playlist_marker_scan` is called without the §4.1
   check, or the draw path shows stale results after the setting is turned off.
 
-- **INV-6** — The scan never runs while content is running.
+- **INV-6** — No entry starts hashing and no request is sent while content
+  is running. An entry or request already started finishes.
   *Test:* manual: open a large playlist, start a game at once; the verbose log
-  shows the scan cancelled before the core's first frame.
+  shows the scan cancelled, and no entry or request started after the core's
+  first frame.
   *Breaks when:* the task ignores content start.
 
 - **INV-7** — The draw path never reads memory the task is writing, and never
