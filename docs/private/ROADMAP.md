@@ -3367,7 +3367,7 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   Kind: investigate.
   Source: gate-failure-2026-11-30.
 
-- 🚧 [RETR-0082] **FIX — A background menu rebuild still moves the cursor on History, Delete Backup and dropdown lists.**
+- ✅ [RETR-0082] **FIX — A background menu rebuild still moves the cursor on History, Delete Backup and dropdown lists.**
   User asked (2026-11-30) that no menu have RETR-0065/0079's jump.
   Sweep on the merged tree (7d9dcdbd37): ra-cursor/refresh-walk.py
   walks every "..." submenu four levels deep from each tab, forces a
@@ -3389,6 +3389,13 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   with upstream). Red/green: 7d9dcdbd37 fails Delete Backup 2->0,
   dropdown 3->1, History 2->0; 56d45bd161 passes all three and both
   controls; walk 93 lists 0 jumps; regress.sh 4/4. Push gating.
+  Shipped 2026-11-30: pushed f1a3bc2c23..f91d8bb8a6 with the pre-push
+  gate skipped, user-authorised: 24 of 26 jobs PASS; the gate's
+  ci-local-selftest failed on the merge's unsorted Linux-samples-tasks
+  paths filter, fixed in f91d8bb8a6 (job re-run PASS); the other FAIL
+  is RETR-0081's rmp3_gapless_test mpeg2_22k case. Installed in
+  RetroArch/retroarch (previous build kept as retroarch.2026-11-30);
+  refresh-cases.sh on the installed copy: 5/5 PASS.
   **Layman:** Some menus still threw the cursor back to the top (or to the ticked option) when something finished in the background; now every menu keeps its place.
   Kind: fix.
   Source: user-request-2026-11-30.
