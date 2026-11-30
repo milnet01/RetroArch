@@ -802,7 +802,8 @@ static bool slang_process_reflection(
             unsigned sim = 0;
 
             if (     semantic == (int)SLANG_TEXTURE_SEMANTIC_SOURCE
-                  && pass_number == 0)
+                  && pass_number < shader_info->passes
+                  && shader_info->pass[pass_number].use_simulated_res)
                sim = shader_info->sim_source_dims;
 
             if (sim)
@@ -1923,7 +1924,7 @@ static bool slang_colour_place_pass(const uint32_t *vs, size_t vs_words,
 static bool slang_compile_remap_internal(const char *shader_path,
       const uint32_t *vs, size_t vs_words,
       const uint32_t *fs, size_t fs_words,
-      bool source, bool linear, enum slang_rect_wrap wrap, bool colour,
+      bool source, bool linear, enum slang_rect_wrap wrap, bool colour, bool planar,
       const struct slang_text_target *text,
       enum slang_rect_result *verdict,
       struct slang_blob **vs_out, struct slang_blob **fs_out,
@@ -1967,7 +1968,8 @@ static bool slang_compile_remap_internal(const char *shader_path,
    rm.offset        = place.offset;
    rm.wrap          = (enum rslc_remap_wrap)wrap;
    rm.linear        = linear;
-   rm.colour        = colour;
+   rm.colour        = colour && !planar;
+   rm.planar        = planar;
    if (colour)
    {
       static const char *const names[] = {
@@ -2022,6 +2024,12 @@ static bool slang_compile_remap_internal(const char *shader_path,
       rm.texels_name = "RARCH_ViewerColour2";
    }
 
+   if (planar)
+   {
+      rm.samplers = slang_frame_names;
+      rm.sampler_count = source ? 3 : 2;
+   }
+
    if (!shader_line_buf_init(&lines))
       return false;
    if (     glslang_read_shader_file_cached(shader_path, &lines, true, false,
@@ -2074,7 +2082,7 @@ bool slang_compile_remapped(const char *shader_path,
       char **vs_text, char **fs_text)
 {
    return slang_compile_remap_internal(shader_path, vs, vs_words, fs, fs_words,
-         source, linear, wrap, false, text, verdict, vs_out, fs_out,
+         source, linear, wrap, false, false, text, verdict, vs_out, fs_out,
          vs_text, fs_text);
 }
 
@@ -2087,7 +2095,20 @@ bool slang_compile_colour(const char *shader_path,
       char **vs_text, char **fs_text)
 {
    return slang_compile_remap_internal(shader_path, vs, vs_words, fs, fs_words,
-         source, false, SLANG_RECT_WRAP_EDGE, true, text, verdict,
+         source, false, SLANG_RECT_WRAP_EDGE, true, false, text, verdict,
+         vs_out, fs_out, vs_text, fs_text);
+}
+
+bool slang_compile_planar(const char *shader_path,
+      const uint32_t *vs, size_t vs_words,
+      const uint32_t *fs, size_t fs_words, bool source, bool linear,
+      const struct slang_text_target *text,
+      enum slang_rect_result *verdict,
+      struct slang_blob **vs_out, struct slang_blob **fs_out,
+      char **vs_text, char **fs_text)
+{
+   return slang_compile_remap_internal(shader_path, vs, vs_words, fs, fs_words,
+         source, linear, SLANG_RECT_WRAP_EDGE, true, true, text, verdict,
          vs_out, fs_out, vs_text, fs_text);
 }
 
@@ -2509,12 +2530,40 @@ bool slang_process(
    if (!*pass->alias && output.meta.name[0])
       strlcpy(pass->alias, output.meta.name, sizeof(pass->alias) - 1);
 
+   if (semantics_map->viewer_colour)
+   {
+#ifdef HAVE_RSLC
+      struct slang_blob *vb = NULL, *fb = NULL;
+      char *vt = NULL, *ft = NULL;
+      enum slang_rect_result result;
+      if (!slang_compile_colour(pass->source.path, output.vertex, output.vertex_len,
+               output.fragment, output.fragment_len, pass_number == 0, &text,
+               &result, &vb, &fb, &vt, &ft)
+            || result == SLANG_RECT_UNSUPPORTED) goto error;
+      if (vb)
+      {
+         glslang_output_set_blob(&output, false, vb);
+         free(output.vertex_text);
+         output.vertex_text = vt;
+      }
+      if (fb)
+      {
+         glslang_output_set_blob(&output, true, fb);
+         free(output.fragment_text);
+         output.fragment_text = ft;
+      }
+#else
+      goto error;
+#endif
+   }
+
    /* Every pass samples the frame as the first does; one with the
     * filter unspecified as the smooth setting the driver gives. */
    out->frame_in_place = false;
    out->frame_unspec   = false;
    out->frame_smooth   = semantics_map->frame_smooth;
-   if (semantics_map->uniforms[SLANG_SEMANTIC_ORIGINAL_RECT])
+   if (!semantics_map->viewer_colour
+         && semantics_map->uniforms[SLANG_SEMANTIC_ORIGINAL_RECT])
    {
       enum slang_rect_result res;
       enum slang_rect_wrap   wrap   = SLANG_RECT_WRAP_BORDER;
@@ -2637,6 +2686,10 @@ bool slang_process(
       if (!slang_process_reflection(NULL, &output,
                shader_info, pass_number, semantics_map, out))
          goto error;
+      /* The source printers use fixed cbuffer slots, independently of
+       * the descriptor bindings retained in the SPIR-V tables. */
+      out->cbuffers[SLANG_CBUFFER_UBO].binding = 0;
+      out->cbuffers[SLANG_CBUFFER_PC].binding = 1;
       glslang_output_free(&output);
       return true;
    }

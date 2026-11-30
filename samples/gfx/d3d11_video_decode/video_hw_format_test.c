@@ -6,6 +6,14 @@
 static unsigned imported, shown, failures;
 static uint32_t received;
 
+enum gfx_surface_submit_result gfx_surface_submit_planes(gfx_surface_t *s,
+      const gfx_surface_planes_t *planes, bool rgba)
+{
+   (void)s; (void)planes; (void)rgba;
+   failures++;
+   return GFX_SURFACE_SUBMIT_FAILED;
+}
+
 settings_t *config_get_ptr(void)
 {
    failures++;
@@ -56,6 +64,20 @@ enum gfx_surface_submit_result gfx_surface_submit(gfx_surface_t *s, unsigned slo
 enum gfx_surface_submit_result gfx_surface_submit_pixels(gfx_surface_t *s,
       const void *pixels, bool rgba)
 { (void)s; (void)pixels; (void)rgba; failures++; return GFX_SURFACE_SUBMIT_FAILED; }
+
+enum gfx_surface_submit_result gfx_surface_submit_pixels_held(gfx_surface_t *s, unsigned slot,
+      const void *pixels, bool rgba)
+{
+   (void)slot;
+   return gfx_surface_submit_pixels(s, pixels, rgba);
+}
+
+enum gfx_surface_submit_result gfx_surface_submit_planes_held(gfx_surface_t *s, unsigned slot,
+      const gfx_surface_planes_t *p, bool rgba)
+{
+   (void)slot;
+   return gfx_surface_submit_planes(s, p, rgba);
+}
 
 enum gfx_surface_submit_result gfx_surface_submit_import(gfx_surface_t *surface,
       const video_frame_import_t *frame)

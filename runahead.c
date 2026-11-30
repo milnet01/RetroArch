@@ -47,6 +47,7 @@
 #include "configuration.h"
 #include "content.h"
 #include "core.h"
+#include "core_instance.h"
 #include "dynamic.h"
 #include "driver.h"
 #include "audio/audio_driver.h"
@@ -61,6 +62,15 @@
 #include "core_load_check.h"
 #include "core_load_file.h"
 #endif
+#ifdef ANDROID
+#include "frontend/drivers/platform_unix.h"
+#endif
+
+/* Video back on unless run-ahead found it off */
+#define RUNAHEAD_VIDEO_RESTORE(video_st) \
+   ((video_st)->main_flags = ((video_st)->main_flags & ~VIDEO_FLAG_ACTIVE) \
+      | (((uint32_t)retro_atomic_load_relaxed_int(&(video_st)->flags) \
+            & VIDEO_FLAG_RUNAHEAD_IS_ACTIVE) ? VIDEO_FLAG_ACTIVE : 0))
 
 static struct retro_savestate_lifetime serialization_interface;
 static enum retro_execution_phase serialization_phase_value;
@@ -474,6 +484,7 @@ void runahead_set_load_content_info(void *data,
 /* enum runahead_copy_status lives in runloop.h (shared with the
  * secondary_core_ensure_exists() callers) */
 static void runahead_copy_reset(bool delete_file);
+static void runahead_add_closing_hooks(runloop_state_t *runloop_st);
 
 static void strcat_alloc(char **dst, const char *s)
 {
@@ -515,9 +526,11 @@ static void strcat_alloc(char **dst, const char *s)
 void runahead_secondary_core_destroy(void *data)
 {
    runloop_state_t *runloop_st      = (runloop_state_t*)data;
+   dylib_t *lib_handle_p            = core_instance_lib_handle(
+         &runloop_st->secondary_core);
 
    /* Nothing calls into the copy once it is closed */
-   runloop_st->secondary_key_event  = NULL;
+   *core_instance_key_event(&runloop_st->secondary_core) = NULL;
 
    /* Drop any unconsumed async copy result (deleting its temp
     * file) and tell an in-flight copy task to discard its result;
@@ -525,7 +538,7 @@ void runahead_secondary_core_destroy(void *data)
     * ever actually created. */
    runahead_copy_reset(true);
 
-   if (!runloop_st->secondary_lib_handle)
+   if (!*lib_handle_p)
       return;
 
    /* unload game from core */
@@ -538,8 +551,8 @@ void runahead_secondary_core_destroy(void *data)
       runloop_st->secondary_core.retro_deinit();
    memset(&runloop_st->secondary_core, 0, sizeof(struct retro_core_t));
 
-   dylib_close(runloop_st->secondary_lib_handle);
-   runloop_st->secondary_lib_handle = NULL;
+   dylib_close(*lib_handle_p);
+   *lib_handle_p                    = NULL;
    /* Delete the on-disk copy of the secondary core and free the
     * path string. The NULL check guards both: filestream_delete
     * is currently NULL-safe but the explicit guard here also
@@ -604,8 +617,8 @@ static char *get_tmpdir_alloc(const char *override_dir)
 }
 
 /* ===== BEGIN runahead tmp dir check =====
- * Whether the copy may go into @dir. On Windows and Android the temp
- * dir is the user's own. Elsewhere it is a shared one like /tmp, where
+ * Whether the copy may go into @dir. On Windows, Android and the
+ * Switch 2 the temp dir is the user's own. Elsewhere it is a shared one like /tmp, where
  * another user could have made @dir first, then planted a link to be
  * overwritten or swapped the copied core before it is loaded. So @dir
  * must be a real directory we own that no one else could have written
@@ -615,7 +628,7 @@ static char *get_tmpdir_alloc(const char *override_dir)
  * is closed off. */
 static bool runahead_tmp_dir_private(const char *dir)
 {
-#if !defined(_WIN32) && !defined(ANDROID)
+#if !defined(_WIN32) && !defined(ANDROID) && !defined(__SWITCH2__)
    struct stat st;
    if (     lstat(dir, &st) != 0
          || !S_ISDIR(st.st_mode)
@@ -663,9 +676,9 @@ static bool runahead_tmp_dir_private(const char *dir)
  * shared per-frame I/O window, not this. */
 #define RUNAHEAD_COPY_STEP_BYTES ((int64_t)4 * 1024 * 1024)
 
-/* Android 6+ maps the second instance from the running core's own
- * file instead: no copy, nothing to hash */
-#if defined(ANDROID) && defined(HAVE_CORE_LOAD_CHECK) \
+/* Android 6+ and glibc map the second instance from the running core's
+ * own file instead: no copy, nothing to hash */
+#if defined(CORE_LOAD_FILE_INSTANCE) && defined(HAVE_CORE_LOAD_CHECK) \
       && !defined(RUNAHEAD_INSTANCE_LOAD)
 #define RUNAHEAD_INSTANCE_LOAD 1
 #endif
@@ -698,6 +711,9 @@ static bool runahead_copy_task_pending   = false;
 typedef struct runahead_copy_handle
 {
    char *src_path;
+#ifdef ANDROID
+   char *read_path;  /* the file the copy reads: src_path, resolved */
+#endif
    char *dir_libretro;
    char *out_path;   /* produced temp file on success */
    /* In-flight VFS copy, advanced one window's worth per handler
@@ -845,10 +861,25 @@ static void runahead_copy_task_begin(runahead_copy_handle_t *h)
    char tmp_path[PATH_MAX_LENGTH];
    char *tmpdir          = NULL;
    char *dst             = NULL;
+   const char *src       = h->src_path;
    const char *core_base = path_basename_nocompression(h->src_path);
 
    h->started = true;
    h->failed  = true;
+
+#ifdef ANDROID
+   /* Read from where the check resolves the core, as its open did: its
+    * path may lead elsewhere by now. The copy keeps the path's name. */
+   if (!android_core_path_resolve(h->src_path, tmp_path, sizeof(tmp_path)))
+   {
+      RARCH_WARN("[Run-Ahead] Not copying \"%s\": not found in the app's own folders.\n",
+            h->src_path);
+      return;
+   }
+   if (!(h->read_path = strdup(tmp_path)))
+      return;
+   src = h->read_path;
+#endif
 
    if (     !core_base || !*core_base
          || !(tmpdir = get_tmpdir_alloc(h->dir_libretro)))
@@ -863,7 +894,7 @@ static void runahead_copy_task_begin(runahead_copy_handle_t *h)
       strcat_alloc(&dst, PATH_DEFAULT_SLASH());
       strcat_alloc(&dst, core_base);
 
-      if ((h->copy = filestream_copy_begin(h->src_path, dst,
+      if ((h->copy = filestream_copy_begin(src, dst,
                   RETRO_VFS_COPY_OVERWRITE)))
       {
          h->copy_dst = dst;
@@ -873,7 +904,7 @@ static void runahead_copy_task_begin(runahead_copy_handle_t *h)
       /* Basename taken (another instance is running this core):
        * fall back to a random name under the same directory. */
       else if ((h->copy = copy_begin_with_random_name(&dst, tmp_path,
-                  h->src_path)))
+                  src)))
       {
          h->copy_dst = dst;
          dst         = NULL;
@@ -897,7 +928,12 @@ static bool runahead_instance_load(runahead_copy_handle_t *h)
    core_file_close(h->instance);
    h->instance = NULL;
    if (!lib)
+   {
+      const char *why = dylib_error();
+      RARCH_LOG("[Run-Ahead] No second instance from the core's own file (%s); copying it.\n",
+            why ? why : "not available");
       return false;
+   }
    if (     !h->primary_run
          || dylib_proc(lib, "retro_run") == h->primary_run)
    {
@@ -1000,8 +1036,13 @@ static void runahead_copy_task_handler(retro_task_t *task)
 #ifdef HAVE_CORE_LOAD_CHECK
       if (h->check)
       {
+#ifdef ANDROID
+         const char *read_path = h->read_path;
+#else
+         const char *read_path = h->src_path;
+#endif
          /* Hashed over the next ticks, then loaded from the file hashed */
-         if ((h->match = core_load_match_new(h->out_path, h->src_path,
+         if ((h->match = core_load_match_new(h->out_path, read_path,
                      &h->src)))
             return;
          h->mismatch = true;
@@ -1099,6 +1140,10 @@ static void runahead_copy_task_free(retro_task_t *task)
          free(h->copy_dst);
       if (h->src_path)
          free(h->src_path);
+#ifdef ANDROID
+      if (h->read_path)
+         free(h->read_path);
+#endif
       if (h->dir_libretro)
          free(h->dir_libretro);
       if (h->out_path)
@@ -1307,7 +1352,8 @@ static bool runloop_environment_secondary_core_hook(
       return true;
    }
 
-   result                         = runloop_environment_cb(cmd, data);
+   result                         = runloop_environment_inst(
+         CORE_INSTANCE_SHADOW_SLOT, cmd, data);
 
    if (runloop_st->flags & RUNLOOP_FLAG_HAS_VARIABLE_UPDATE)
    {
@@ -1332,6 +1378,8 @@ void runahead_clear_controller_port_map(void *data)
       runloop_st->port_map[i] = -1;
 }
 
+static void secondary_core_input_poll_null(void) { }
+
 static enum runahead_copy_status secondary_core_create(
       runloop_state_t *runloop_st,
       const char *path_directory_libretro, unsigned num_active_users)
@@ -1341,13 +1389,23 @@ static enum runahead_copy_status secondary_core_create(
    dylib_t copied_lib            = NULL;
    const enum rarch_core_type
       last_core_type             = runloop_st->last_core_type;
-   rarch_system_info_t *sys_info = &runloop_st->system;
+   rarch_system_info_t *sys_info = core_instance_system(
+         &runloop_st->secondary_core);
+   struct retro_callbacks *callbacks = core_instance_callbacks(
+         &runloop_st->secondary_core);
    uint8_t flags                 = content_get_flags();
+
+   /* Between the cores of a content switch: the next core asks again */
+   if (!(runloop_st->current_core.flags & RETRO_CORE_FLAG_INITED))
+      return RUNAHEAD_COPY_PENDING;
 
    if (     (last_core_type != CORE_TYPE_PLAIN)
          || (!runloop_st->load_content_info)
          || ( runloop_st->load_content_info->special))
       return RUNAHEAD_COPY_UNAVAILABLE;
+
+   /* The menu can start a copy before run-ahead hooks the core */
+   runahead_add_closing_hooks(runloop_st);
 
    /* The core binary is duplicated by a task; until the copy
     * completes this reports PENDING and the caller runs the
@@ -1365,14 +1423,13 @@ static enum runahead_copy_status secondary_core_create(
    runloop_st->secondary_library_path = copied_path;
    /* Opened by the task; runloop_init_libretro_symbols takes it as
     * it is and opens the path itself only when this is NULL. */
-   runloop_st->secondary_lib_handle   = copied_lib;
+   *core_instance_lib_handle(&runloop_st->secondary_core) = copied_lib;
 
    /* Load Core */
-   if (!runloop_init_libretro_symbols(runloop_st,
-            CORE_TYPE_PLAIN, &runloop_st->secondary_core,
-            copied_path ? copied_path : path_get(RARCH_PATH_CORE),
-            &runloop_st->secondary_lib_handle))
-      return false;
+   if (!runloop_init_libretro_symbols(CORE_TYPE_PLAIN,
+            &runloop_st->secondary_core,
+            copied_path ? copied_path : path_get(RARCH_PATH_CORE)))
+      goto error;
 
    runloop_st->secondary_core.flags |= RETRO_CORE_FLAG_SYMBOLS_INITED;
    runloop_st->secondary_core.retro_set_environment(
@@ -1387,11 +1444,6 @@ static enum runahead_copy_status secondary_core_create(
       runloop_st->secondary_core.flags &= ~RETRO_CORE_FLAG_INITED;
 
    /* Load Content */
-   /* disabled due to crashes */
-   if (    (!runloop_st->load_content_info)
-         || (runloop_st->load_content_info->special))
-      return false;
-
    if ( (   runloop_st->load_content_info->content->size > 0)
          && runloop_st->load_content_info->content->elems[0].data)
    {
@@ -1418,17 +1470,26 @@ static enum runahead_copy_status secondary_core_create(
    if (!(runloop_st->secondary_core.flags & RETRO_CORE_FLAG_INITED))
       goto error;
 
-   core_set_default_callbacks(&runloop_st->secondary_callbacks);
+   /* It only ever runs a frame ahead on the input last polled */
+   core_set_default_callbacks(callbacks);
+   callbacks->frame_cb        =
+      video_driver_frame_slot[CORE_INSTANCE_SHADOW_SLOT];
+   callbacks->sample_cb       =
+      audio_driver_sample_slot[CORE_INSTANCE_SHADOW_SLOT];
+   callbacks->sample_batch_cb =
+      audio_driver_sample_batch_slot[CORE_INSTANCE_SHADOW_SLOT];
+   callbacks->poll_cb  = secondary_core_input_poll_null;
+   callbacks->state_cb = input_state_get_last;
    runloop_st->secondary_core.retro_set_video_refresh(
-         runloop_st->secondary_callbacks.frame_cb);
+         callbacks->frame_cb);
    runloop_st->secondary_core.retro_set_audio_sample(
-         runloop_st->secondary_callbacks.sample_cb);
+         callbacks->sample_cb);
    runloop_st->secondary_core.retro_set_audio_sample_batch(
-         runloop_st->secondary_callbacks.sample_batch_cb);
+         callbacks->sample_batch_cb);
    runloop_st->secondary_core.retro_set_input_state(
-         runloop_st->secondary_callbacks.state_cb);
+         callbacks->state_cb);
    runloop_st->secondary_core.retro_set_input_poll(
-         runloop_st->secondary_callbacks.poll_cb);
+         callbacks->poll_cb);
 
    if (sys_info)
    {
@@ -1450,6 +1511,8 @@ static enum runahead_copy_status secondary_core_create(
    runahead_clear_controller_port_map(runloop_st);
 #endif
 
+   /* Booted on its own: sync it before it runs */
+   runloop_st->flags |= RUNLOOP_FLAG_RUNAHEAD_FORCE_INPUT_DIRTY;
    return RUNAHEAD_COPY_READY;
 
 error:
@@ -1495,46 +1558,38 @@ static bool secondary_core_deserialize(runloop_state_t *runloop_st,
 }
 #endif
 
-static void secondary_core_input_poll_null(void) { }
-
 static bool secondary_core_run_use_last_input(runloop_state_t *runloop_st)
 {
-   retro_input_poll_t old_poll_function;
-   retro_input_state_t old_input_function;
-
+   enum runahead_copy_status status =
+      secondary_core_ensure_exists(runloop_st, config_get_ptr());
+   if (status != RUNAHEAD_COPY_READY)
    {
-      enum runahead_copy_status status =
-         secondary_core_ensure_exists(runloop_st, config_get_ptr());
-      if (status != RUNAHEAD_COPY_READY)
-      {
-         if (status == RUNAHEAD_COPY_UNAVAILABLE)
-            runahead_secondary_core_destroy(runloop_st);
-         /* PENDING: leave the copy task running */
-         return false;
-      }
+      if (status == RUNAHEAD_COPY_UNAVAILABLE)
+         runahead_secondary_core_destroy(runloop_st);
+      /* PENDING: leave the copy task running */
+      return false;
    }
-
-   old_poll_function                        = runloop_st->secondary_callbacks.poll_cb;
-   old_input_function                       = runloop_st->secondary_callbacks.state_cb;
-
-   runloop_st->secondary_callbacks.poll_cb  = secondary_core_input_poll_null;
-   runloop_st->secondary_callbacks.state_cb = input_state_get_last;
-
-   runloop_st->secondary_core.retro_set_input_poll(
-         runloop_st->secondary_callbacks.poll_cb);
-   runloop_st->secondary_core.retro_set_input_state(
-         runloop_st->secondary_callbacks.state_cb);
-
    runloop_st->secondary_core.retro_run();
-   runloop_st->secondary_callbacks.poll_cb  = old_poll_function;
-   runloop_st->secondary_callbacks.state_cb = old_input_function;
-
-   runloop_st->secondary_core.retro_set_input_poll(
-         runloop_st->secondary_callbacks.poll_cb);
-   runloop_st->secondary_core.retro_set_input_state(
-         runloop_st->secondary_callbacks.state_cb);
-
+   runloop_st->secondary_core.flags |= RETRO_CORE_FLAG_HAS_RUN;
    return true;
+}
+
+/* A run of the second instance with its audio dropped, and its video
+ * too unless @show; whether it ran sets whether it is used */
+static void secondary_core_run_quiet(runloop_state_t *runloop_st,
+      video_driver_state_t *video_st, audio_driver_state_t *audio_st,
+      bool show)
+{
+   if (!show)
+      video_st->main_flags &= ~VIDEO_FLAG_ACTIVE;
+   AUDIO_FLAGS_SET(audio_st, AUDIO_FLAG_SUSPENDED | AUDIO_FLAG_HARD_DISABLE);
+   if (secondary_core_run_use_last_input(runloop_st))
+      runloop_st->flags |=  RUNLOOP_FLAG_RUNAHEAD_SECONDARY_CORE_AVAILABLE;
+   else
+      runloop_st->flags &= ~RUNLOOP_FLAG_RUNAHEAD_SECONDARY_CORE_AVAILABLE;
+   AUDIO_FLAGS_CLEAR(audio_st, AUDIO_FLAG_SUSPENDED | AUDIO_FLAG_HARD_DISABLE);
+   if (!show)
+      RUNAHEAD_VIDEO_RESTORE(video_st);
 }
 
 void runahead_remember_controller_port_device(void *data,
@@ -1754,7 +1809,7 @@ static void runahead_deinit_hook(void)
       runloop_st->current_core.retro_deinit();
 }
 
-static void runahead_add_hooks(runloop_state_t *runloop_st)
+static void runahead_add_closing_hooks(runloop_state_t *runloop_st)
 {
    if (!runloop_st->original_retro_deinit)
    {
@@ -1768,6 +1823,11 @@ static void runahead_add_hooks(runloop_state_t *runloop_st)
       runloop_st->original_retro_unload          = runloop_st->current_core.retro_unload_game;
       runloop_st->current_core.retro_unload_game = runahead_unload_hook;
    }
+}
+
+static void runahead_add_hooks(runloop_state_t *runloop_st)
+{
+   runahead_add_closing_hooks(runloop_st);
    runahead_add_input_state_hook(runloop_st);
 }
 
@@ -1777,7 +1837,8 @@ static void runahead_err(runloop_state_t *runloop_st)
 {
    runloop_st->flags &= ~RUNLOOP_FLAG_RUNAHEAD_AVAILABLE;
    runahead_savestate_info_free(runloop_st);
-   runahead_remove_hooks(runloop_st);
+   /* The unload and deinit hooks stay: they close the second instance */
+   runahead_remove_input_state_hook(runloop_st);
    runloop_st->flags                         |= RUNLOOP_FLAG_RUNAHEAD_SAVE_STATE_SIZE_KNOWN;
 }
 
@@ -1863,6 +1924,12 @@ static bool runahead_load_state(runloop_state_t *runloop_st, bool *reset)
 static bool runahead_load_state_secondary(runloop_state_t *runloop_st, settings_t *settings)
 {
    retro_ctx_serialize_info_t *info = &runloop_st->runahead_savestate_info;
+
+   /* A MUST_INITIALIZE core takes no state before it has run once */
+   if (     !(runloop_st->secondary_core.flags & RETRO_CORE_FLAG_HAS_RUN)
+         &&  (core_serialization_quirks() & RETRO_SERIALIZATION_QUIRK_MUST_INITIALIZE))
+      secondary_core_run_quiet(runloop_st, video_state_get_ptr(),
+            audio_state_get_ptr(), false);
 
    if (!secondary_core_deserialize(runloop_st, settings,
             info->data_const, info->size))
@@ -2002,9 +2069,8 @@ static bool runahead_run_impl(void *data,
       /* PENDING: the copy task is still duplicating the core
        * binary. Run the single-instance savestate method for this
        * frame (identical output) and retry next frame; the
-       * secondary instance attaches seamlessly once ready, since
-       * it is (re)synchronised from a savestate every time it
-       * runs anyway. */
+       * secondary instance is synchronised from a savestate on
+       * the frame it attaches. */
    }
 #endif
 
@@ -2035,11 +2101,7 @@ static bool runahead_run_impl(void *data,
 
          if (suspended_frame)
          {
-            if ((uint32_t)retro_atomic_load_relaxed_int(&video_st->flags) & VIDEO_FLAG_RUNAHEAD_IS_ACTIVE)
-               video_st->main_flags |=  VIDEO_FLAG_ACTIVE;
-            else
-               video_st->main_flags &= ~VIDEO_FLAG_ACTIVE;
-
+            RUNAHEAD_VIDEO_RESTORE(video_st);
             AUDIO_FLAGS_CLEAR(audio_st, AUDIO_FLAG_SUSPENDED);
          }
 
@@ -2085,10 +2147,7 @@ static bool runahead_run_impl(void *data,
       serialization_phase_value = RETRO_EXECUTION_PHASE_RETAINED;
       video_st->main_flags &= ~VIDEO_FLAG_ACTIVE;
       advanced = core_run();
-      if ((uint32_t)retro_atomic_load_relaxed_int(&video_st->flags) & VIDEO_FLAG_RUNAHEAD_IS_ACTIVE)
-         video_st->main_flags |=  VIDEO_FLAG_ACTIVE;
-      else
-         video_st->main_flags &= ~VIDEO_FLAG_ACTIVE;
+      RUNAHEAD_VIDEO_RESTORE(video_st);
 
       if (!advanced)
          return false;
@@ -2118,27 +2177,10 @@ static bool runahead_run_impl(void *data,
          }
 
          for (frame_number = 0; frame_number < runahead_count - 1; frame_number++)
-         {
-            video_st->main_flags &= ~VIDEO_FLAG_ACTIVE;
-            AUDIO_FLAGS_SET(audio_st, AUDIO_FLAG_SUSPENDED | AUDIO_FLAG_HARD_DISABLE);
-            if (secondary_core_run_use_last_input(runloop_st))
-               runloop_st->flags        |=  RUNLOOP_FLAG_RUNAHEAD_SECONDARY_CORE_AVAILABLE;
-            else
-               runloop_st->flags        &= ~RUNLOOP_FLAG_RUNAHEAD_SECONDARY_CORE_AVAILABLE;
-            AUDIO_FLAGS_CLEAR(audio_st, AUDIO_FLAG_SUSPENDED | AUDIO_FLAG_HARD_DISABLE);
-            if ((uint32_t)retro_atomic_load_relaxed_int(&video_st->flags) & VIDEO_FLAG_RUNAHEAD_IS_ACTIVE)
-               video_st->main_flags |=  VIDEO_FLAG_ACTIVE;
-            else
-               video_st->main_flags &= ~VIDEO_FLAG_ACTIVE;
-         }
+            secondary_core_run_quiet(runloop_st, video_st, audio_st, false);
       }
       serialization_phase_value = RETRO_EXECUTION_PHASE_SPECULATIVE;
-      AUDIO_FLAGS_SET(audio_st, AUDIO_FLAG_SUSPENDED | AUDIO_FLAG_HARD_DISABLE);
-      if (secondary_core_run_use_last_input(runloop_st))
-         runloop_st->flags              |=  RUNLOOP_FLAG_RUNAHEAD_SECONDARY_CORE_AVAILABLE;
-      else
-         runloop_st->flags              &= ~RUNLOOP_FLAG_RUNAHEAD_SECONDARY_CORE_AVAILABLE;
-      AUDIO_FLAGS_CLEAR(audio_st, AUDIO_FLAG_SUSPENDED | AUDIO_FLAG_HARD_DISABLE);
+      secondary_core_run_quiet(runloop_st, video_st, audio_st, true);
 #endif
    }
    runloop_st->flags &= ~RUNLOOP_FLAG_RUNAHEAD_FORCE_INPUT_DIRTY;

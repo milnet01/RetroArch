@@ -1016,6 +1016,9 @@ void runloop_path_fill_names(void);
  * be performed, otherwise false (0).
  **/
 bool runloop_environment_cb(unsigned cmd, void *data);
+/* For the instance in @slot (core_instance.h); runloop_environment_cb
+ * is slot 0's. */
+bool runloop_environment_inst(unsigned slot, unsigned cmd, void *data);
 
 void runloop_msg_queue_push(const char *msg, size_t len,
       unsigned prio, unsigned duration,
@@ -1096,6 +1099,13 @@ bool runloop_core_probe_live(void);
 void runloop_performance_counter_register(
       struct retro_perf_counter *perf);
 
+void runloop_runtime_log_save_state_slot(runloop_state_t *runloop_st,
+      settings_t *settings);
+
+int runloop_runtime_log_state_slot(settings_t *settings,
+      const char *content_path, const char *core_path,
+      const char *name_savestate);
+
 void runloop_runtime_log_deinit(
       runloop_state_t *runloop_st,
       bool content_runtime_log,
@@ -1156,9 +1166,10 @@ void runloop_task_msg_queue_push(
 
 /* Status of the asynchronous secondary-core binary copy. Only
  * RUNAHEAD_COPY_READY means the secondary instance exists and its
- * function pointers are safe to call; PENDING means the copy task
- * is still running (callers should skip quietly and retry later,
- * NOT tear the secondary state down). */
+ * function pointers are safe to call; PENDING means it cannot be
+ * made yet, with the copy task running or no core up (callers
+ * should skip quietly and retry later, NOT tear the secondary
+ * state down). */
 enum runahead_copy_status
 {
    RUNAHEAD_COPY_UNAVAILABLE = 0,
@@ -1203,6 +1214,18 @@ bool runloop_get_current_savestate_path(char *path, size_t len);
 
 bool runloop_get_savestate_path(char *path, size_t len, int slot);
 
+bool runloop_savestate_exists(int slot);
+
+bool runloop_savestate_name_exists(const char *name_savestate, int slot);
+
+bool runloop_savestate_name_slot_path(char *s, size_t len,
+      const char *name_savestate, int state_slot);
+
+/* Where @content_path's states would be named, as a load resolves
+ * it with the current core; changes no state and creates nothing. */
+void runloop_savestate_name_for_content(settings_t *settings,
+      const char *content_path, char *s, size_t len);
+
 bool runloop_get_replay_path(char *path, size_t len, int slot);
 
 void runloop_state_free(runloop_state_t *runloop_st);
@@ -1224,11 +1247,9 @@ void runloop_path_deinit_subsystem(void);
  * @return true on success, or false if symbols could not be loaded.
  **/
 bool runloop_init_libretro_symbols(
-      void *data,
       enum rarch_core_type type,
-      struct retro_core_t *current_core,
-      const char *lib_path,
-      void *_lib_handle_p);
+      struct retro_core_t *inst,
+      const char *lib_path);
 
 runloop_state_t *runloop_state_get_ptr(void);
 

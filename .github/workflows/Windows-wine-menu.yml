@@ -154,6 +154,13 @@ jobs:
             cp "$(ls /usr/lib/gcc/x86_64-w64-mingw32/*-win32/$f | head -n 1)" .
           done
 
+      - name: RGUI thumbnails use native pixels and borrowed filter rows
+        run: |
+          python3 samples/menu/rgui_media/build.py --test-source samples/menu/rgui_media/thumbnail_point_test.c --output samples/menu/rgui_media/thumbnail_point_test.exe
+          WINEDEBUG=-all wine samples/menu/rgui_media/thumbnail_point_test.exe
+          python3 samples/menu/rgui_media/build.py --test-source samples/menu/rgui_media/thumbnail_filtered_test.c --output samples/menu/rgui_media/thumbnail_filtered_test.exe
+          WINEDEBUG=-all wine samples/menu/rgui_media/thumbnail_filtered_test.exe
+
       - name: Menus on every driver, compared with D3D11 (Wine, Xvfb, llvmpipe)
         shell: bash
         run: |
@@ -183,6 +190,8 @@ jobs:
             xvfb-run -a python3 samples/gfx/d3d_failure_paths/gpu.py
           CC=x86_64-w64-mingw32-gcc RUNNER=wine REQUIRE_D3D11=1 \
             xvfb-run -a python3 samples/gfx/d3d_failure_paths/lend_gpu.py
+          CC=x86_64-w64-mingw32-gcc RUNNER=wine REQUIRE_D3D11=1 \
+            xvfb-run -a python3 samples/gfx/d3d_p010_import/run.py --pool-only
           CC=x86_64-w64-mingw32-gcc RUNNER=wine REQUIRE_D3D11=1 \
             xvfb-run -a python3 samples/gfx/d3d_failure_paths/sw_lend_gpu.py
           CC=x86_64-w64-mingw32-gcc RUNNER=wine REQUIRE_D3D10=1 \

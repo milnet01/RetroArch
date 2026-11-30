@@ -54,6 +54,7 @@
 #include "../common/d3d9_common.h"
 
 #include "../video_driver.h"
+#include "../video_thread_hw_fence.h"
 
 #ifdef HAVE_CONFIG_H
 #include "../../config.h"
@@ -7460,42 +7461,6 @@ static bool d3d9_hlsl_hw_ring_install(void *data, const void *image,
    return true;
 }
 
-/* One device, one command stream: a frame issued is a frame done */
-static bool d3d9_hlsl_hw_ring_fence_new(void *data, void **fence)
-{
-   HANDLE ev;
-   (void)data;
-   if (!fence || !(ev = CreateEvent(NULL, FALSE, FALSE, NULL)))
-      return false;
-   *fence = (void*)ev;
-   return true;
-}
-
-static void d3d9_hlsl_hw_ring_fence_free(void *data, void *fence)
-{
-   (void)data;
-   if (fence)
-      CloseHandle((HANDLE)fence);
-}
-
-static void d3d9_hlsl_hw_ring_fence_signal(void *data, void *fence)
-{
-   (void)data;
-   if (fence)
-      SetEvent((HANDLE)fence);
-}
-
-static bool d3d9_hlsl_hw_ring_fence_wait(void *data, void *fence,
-      unsigned timeout_us)
-{
-   (void)data;
-   if (!fence)
-      return true;
-   return WaitForSingleObject((HANDLE)fence,
-         timeout_us == HW_RING_WAIT_FOREVER
-         ? INFINITE : (timeout_us + 999) / 1000) == WAIT_OBJECT_0;
-}
-
 static void d3d9_hlsl_hw_init(d3d9_video_t *d3d, const video_info_t *info)
 {
    d3d->hw.shared                    = false;
@@ -8801,6 +8766,9 @@ static void d3d9_hlsl_free(void *data)
       win32_destroy_window();
 #endif
    }
+#ifdef HAVE_THREADS
+   gfx_cpu_menu_memory_destroy(&d3d->menu_mem);
+#endif
    free(d3d);
 }
 
@@ -9705,7 +9673,13 @@ static void d3d9_hlsl_frame_mem_free(void *data, uintptr_t id)
 {
    d3d9_video_t *d3d = (d3d9_video_t*)data;
    if (d3d)
+   {
+#ifdef HAVE_THREADS
+      if (gfx_cpu_menu_memory_free(&d3d->menu_mem, id))
+         return;
+#endif
       d3d9_frame_mem_free(&d3d->sw_fb, id);
+   }
 }
 #endif
 
@@ -9729,6 +9703,22 @@ static void d3d9_hlsl_invalidate_hw_render_cache(void *data)
    d3d->hw.ring_tex = NULL;
    d3d9_hlsl_hw_leave(d3d);
 }
+#endif
+
+#ifdef HAVE_THREADS
+static void *d3d9_hlsl_menu_mem_alloc(void *data, size_t size, uintptr_t *id)
+{
+   d3d9_video_t *d3d = (d3d9_video_t*)data;
+   return gfx_cpu_menu_memory_alloc(d3d ? &d3d->menu_mem : NULL, size, id);
+}
+#ifndef D3D9_VIEWS
+static void d3d9_hlsl_menu_mem_free(void *data, uintptr_t id)
+{
+   d3d9_video_t *d3d = (d3d9_video_t*)data;
+   if (d3d)
+      gfx_cpu_menu_memory_free(&d3d->menu_mem, id);
+}
+#endif
 #endif
 
 static const video_poke_interface_t d3d9_hlsl_poke_interface = {
@@ -9773,10 +9763,10 @@ static const video_poke_interface_t d3d9_hlsl_poke_interface = {
    d3d9_hlsl_get_last_present_time,
 #ifdef D3D9_HW_RENDER
    d3d9_hlsl_hw_ring_install,
-   d3d9_hlsl_hw_ring_fence_new,
-   d3d9_hlsl_hw_ring_fence_free,
-   d3d9_hlsl_hw_ring_fence_signal,
-   d3d9_hlsl_hw_ring_fence_wait,
+   hw_fence_issued_new, /* one device, one command stream */
+   hw_fence_issued_free,
+   hw_fence_issued_signal,
+   hw_fence_issued_wait,
 #else
    NULL, /* hw_ring_install */
    NULL, /* hw_ring_fence_new */
@@ -9790,20 +9780,45 @@ static const video_poke_interface_t d3d9_hlsl_poke_interface = {
    NULL, /* hw_ring_context_free */
    NULL, /* hw_ring_framebuffer */
    d3d9_hlsl_update_texture,
-   d3d9_hlsl_get_swap_interval_cap
-#ifdef D3D9_VIEWS
-   ,
+   d3d9_hlsl_get_swap_interval_cap,
    NULL, /* texture_lend */
    NULL, /* texture_lend_ready */
+#ifdef D3D9_VIEWS
    d3d9_hlsl_get_last_present_wait,
    d3d9_hlsl_set_view_count,
+#else
+   NULL, /* get_last_present_wait */
+   NULL, /* set_view_count */
+#endif
    NULL, /* hw_context_destroying */
    NULL, /* get_headset_refresh */
    NULL, /* set_frame_format */
+#ifdef D3D9_VIEWS
    d3d9_hlsl_frame_mem_alloc,
    d3d9_hlsl_frame_mem_ready,
-   d3d9_hlsl_frame_mem_free
+   d3d9_hlsl_frame_mem_free,
+#else
+   NULL, /* frame_mem_alloc */
+#ifdef HAVE_THREADS
+   gfx_cpu_menu_memory_ready,
+   d3d9_hlsl_menu_mem_free,
+#else
+   NULL, /* frame_mem_ready */
+   NULL, /* frame_mem_free */
 #endif
+#endif
+   NULL, /* get_device */
+   NULL, /* import_texture */
+   NULL, /* get_last_present_sync */
+   NULL, /* record_read */
+   NULL, /* import_movie_frame */
+   NULL, /* get_menu_framebuffer */
+#ifdef HAVE_THREADS
+   d3d9_hlsl_menu_mem_alloc,
+#else
+   NULL, /* menu_mem_alloc */
+#endif
+   0 /* menu_mem_pitch_align */
 };
 
 static void d3d9_hlsl_get_poke_interface(void *data,

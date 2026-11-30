@@ -519,6 +519,12 @@ typedef struct
    uint64_t free_samples_count;
 
    struct audio_record_source *record_source;
+   /* producer-only: a wider int16 batch whose fold to stereo into
+    * fold_dst has not been made; the flush folds it where it converts
+    * to float, or makes it there for a reader of the int16 frames.
+    * NULL: none pending. */
+   const int16_t *fold_src;
+   void *fold_dst;
 #if defined(HAVE_RECORD_MEDIACODEC) || defined(HAVE_PYROWAVE) || defined(RECORD_AUDIO_TAP_TEST)
    audio_driver_ptr_t record_tap;       /* struct record_audio_tap */
    /* Taken out of record_tap, not yet past the passes that saw it. */
@@ -768,6 +774,10 @@ typedef struct
     * the consumer renders them where they lie. */
    unsigned pipe_channels;
    unsigned pipe_layout; /* producer-only requested layout */
+   /* producer-only: the layout a stereo ring's publish folds from, 0 none */
+   unsigned pipe_fold_layout;
+   unsigned fold_channels;   /* with fold_src */
+   unsigned fold_layout;
    /* The output rate setting as of the driver's init - what the device
     * was asked to open at. The flush's sink accounting divides by it,
     * and the flush runs on the pipeline consumer, so it is latched
@@ -1489,6 +1499,10 @@ bool audio_driver_mixer_prepare_format(unsigned *rate, bool *s16);
 
 bool audio_driver_mixer_add_stream(audio_mixer_stream_params_t *params);
 
+bool audio_driver_mixer_add_stream_observed(audio_mixer_stream_params_t *params,
+      audio_mixer_voice_t **voice, size_t *serial,
+      const audio_mixer_observer_t *observer);
+
 /* As add_stream, with a clock binding captured before the existing
  * state lock is released. The static-pool voice stays addressable;
  * compare its serial before using a later clock snapshot. Outputs
@@ -1541,6 +1555,10 @@ void audio_driver_mixer_stop_stream(unsigned i);
 float audio_driver_mixer_get_stream_volume(unsigned i);
 
 void audio_driver_mixer_set_stream_volume(unsigned i, float vol);
+
+/* Stop sounds and refuse late stream admissions before draining exit tasks.
+ * Voice infrastructure stays alive until normal audio driver teardown. */
+void audio_driver_mixer_shutdown(void);
 
 void audio_driver_mixer_remove_stream(unsigned i);
 
@@ -1607,6 +1625,9 @@ bool audio_driver_find_driver(const char *audio_drv,
  * Audio sample render callback function.
  **/
 void audio_driver_sample(int16_t left, int16_t right);
+/* Each core-facing entry by instance slot (core_instance.h); slot 0's
+ * is the entry itself. */
+extern const retro_audio_sample_t audio_driver_sample_slot[];
 
 /**
  * audio_driver_sample_batch:
@@ -1618,24 +1639,32 @@ void audio_driver_sample(int16_t left, int16_t right);
  * Returns: amount of frames sampled.
  **/
 size_t audio_driver_sample_batch(const int16_t *data, size_t frames);
+extern const retro_audio_sample_batch_t audio_driver_sample_batch_slot[];
 
 /**
  * audio_driver_sample_batch_float:
  *
- * Float counterpart of audio_driver_sample_batch(), handed to a core via
- * RETRO_ENVIRONMENT_GET_AUDIO_SAMPLE_BATCH_FLOAT. Samples are interleaved
+ * Float counterpart of audio_driver_sample_batch(). Samples are interleaved
  * stereo float normalized to [-1.0, 1.0].
  *
  * @return Number of frames processed.
  **/
 size_t audio_driver_sample_batch_float(const float *data, size_t frames);
+/* Handed to a core via RETRO_ENVIRONMENT_GET_AUDIO_SAMPLE_BATCH_FLOAT. */
+extern const retro_audio_sample_batch_float_t
+   audio_driver_sample_batch_float_slot[];
 
-/* The multi-channel batch entries handed to a core that negotiated
- * RETRO_ENVIRONMENT_GET_AUDIO_SAMPLE_BATCH_MULTI: a frame of the
- * layout's channels, folded to stereo and passed to the classic
- * entry of the same sample format. 0 for a layout not taken. */
+/* The multi-channel batch entries: a frame of the layout's channels,
+ * folded to stereo and passed to the classic entry of the same sample
+ * format. 0 for a layout not taken. */
 size_t audio_driver_sample_batch_multi_int16(const int16_t *data, size_t frames, unsigned channels, unsigned layout);
 size_t audio_driver_sample_batch_multi_float(const float *data, size_t frames, unsigned channels, unsigned layout);
+/* Handed to a core that negotiated
+ * RETRO_ENVIRONMENT_GET_AUDIO_SAMPLE_BATCH_MULTI. */
+extern const retro_audio_sample_batch_multi_int16_t
+   audio_driver_sample_batch_multi_int16_slot[];
+extern const retro_audio_sample_batch_multi_float_t
+   audio_driver_sample_batch_multi_float_slot[];
 
 #ifdef HAVE_REWIND
 /**

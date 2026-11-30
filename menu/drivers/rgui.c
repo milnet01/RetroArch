@@ -419,6 +419,7 @@ typedef struct
    rgui_colors_t colors;   /* int16_t alignment */
 
    struct scaler_ctx image_scaler;
+   uint32_t image_scaler_row[RGUI_MAX_FB_WIDTH * 2];
    menu_input_pointer_t pointer;
 
    char entry_index_str[32];
@@ -2767,7 +2768,8 @@ static bool rgui_request_thumbnail(
       if (path_is_valid(path))
       {
          if (image_texture_get_type(path) == IMAGE_TYPE_MP4
-               || image_texture_get_type(path) == IMAGE_TYPE_WEBM)
+               || image_texture_get_type(path) == IMAGE_TYPE_WEBM
+               || menu_media_music_supported(path))
             return true;
          /* Would like to cancel any existing image load tasks
           * here, but can't see how to do it... */
@@ -2807,22 +2809,15 @@ static bool rgui_request_thumbnail(
  * Box averaging is exact here - it averages precisely the pixels being
  * discarded - so this costs nothing in quality, and it is faster
  * besides, the expensive filter seeing far fewer input pixels. */
-static uint32_t *rgui_downscale_box(const uint32_t *src,
-      unsigned src_dims, unsigned f, unsigned *out_dims)
+static void rgui_downscale_box_to(const uint32_t *src,
+      unsigned src_dims, unsigned f, uint32_t *argb,
+      uint16_t *native, bool dither)
 {
    unsigned x, y, i, j;
    unsigned n  = f * f;
    unsigned sw = VIDEO_SCALE_W(src_dims);
    unsigned dw = sw / f;
    unsigned dh = VIDEO_SCALE_H(src_dims) / f;
-   uint32_t *d;
-
-   if ((dw < 1) || (dh < 1))
-      return NULL;
-
-   if (!(d = (uint32_t*)malloc((size_t)dw * dh * sizeof(uint32_t))))
-      return NULL;
-
    for (y = 0; y < dh; y++)
    {
       for (x = 0; x < dw; x++)
@@ -2843,14 +2838,74 @@ static uint32_t *rgui_downscale_box(const uint32_t *src,
             }
          }
 
-         d[(size_t)y * dw + x] =
-               ((a / n) << 24) | ((r / n) << 16)
-             | ((g / n) <<  8) |  (b / n);
+         {
+            uint32_t pixel = ((a / n) << 24) | ((r / n) << 16)
+                           | ((g / n) << 8) | (b / n);
+            size_t offset = (size_t)y * dw + x;
+            if (native)
+               native[offset] = dither
+                  ? argb32_to_pixel_platform_format_dither(pixel, x, y)
+                  : argb32_to_pixel_platform_format(pixel);
+            else
+               argb[offset] = pixel;
+         }
       }
    }
 
+}
+
+static uint32_t *rgui_downscale_box(const uint32_t *src,
+      unsigned src_dims, unsigned f, unsigned *out_dims)
+{
+   unsigned dw = VIDEO_SCALE_W(src_dims) / f;
+   unsigned dh = VIDEO_SCALE_H(src_dims) / f;
+   uint32_t *pixels;
+   if (!dw || !dh)
+      return NULL;
+   pixels = (uint32_t*)malloc((size_t)dw * dh * sizeof(*pixels));
+   if (!pixels)
+      return NULL;
+   rgui_downscale_box_to(src, src_dims, f, pixels, NULL, false);
    *out_dims = VIDEO_SCALE_PACK(dw, dh);
-   return d;
+   return pixels;
+}
+
+struct rgui_thumbnail_box_rows
+{
+   const uint32_t *src;
+   uint32_t *row;
+   unsigned dims, factor;
+};
+
+static const uint32_t *rgui_thumbnail_box_row(void *user, unsigned y)
+{
+   struct rgui_thumbnail_box_rows *box = (struct rgui_thumbnail_box_rows*)user;
+   unsigned sw = VIDEO_SCALE_W(box->dims);
+   if (box->factor == 1)
+      return box->src + (size_t)y * sw;
+   rgui_downscale_box_to(box->src + (size_t)y * box->factor * sw,
+         VIDEO_SCALE_PACK(sw, box->factor), box->factor, box->row, NULL, false);
+   return box->row;
+}
+
+struct rgui_thumbnail_native
+{
+   uint16_t *pixels;
+   bool dither;
+};
+
+static void rgui_thumbnail_native_row(void *user, const uint32_t *pixels,
+      unsigned width, unsigned y)
+{
+   struct rgui_thumbnail_native *output = (struct rgui_thumbnail_native*)user;
+   uint16_t *dst = output->pixels + (size_t)y * width;
+   unsigned x;
+   if (output->dither)
+      for (x = 0; x < width; x++)
+         dst[x] = argb32_to_pixel_platform_format_dither(pixels[x], x, y);
+   else
+      for (x = 0; x < width; x++)
+         dst[x] = argb32_to_pixel_platform_format(pixels[x]);
 }
 
 static bool rgui_downscale_thumbnail(
@@ -2858,7 +2913,8 @@ static bool rgui_downscale_thumbnail(
       unsigned max_dims,
       unsigned thumbnail_downscaler,
       struct texture_image *image_src,
-      struct texture_image *image_dst)
+      struct texture_image *image_dst,
+      uint16_t *native_pixels, bool dither)
 {
    video_driver_state_t *video_st = video_state_get_ptr();
    bool thumbnail_core_aspect     = *rgui->savestate_thumbnail_file_path;
@@ -2921,10 +2977,6 @@ static bool rgui_downscale_thumbnail(
          image_dst->width        = max_width;
    }
 
-   /* Allocate pixel buffer */
-   if (!(image_dst->pixels = (uint32_t*)calloc(image_dst->width * image_dst->height, sizeof(uint32_t))))
-      return false;
-
    /* Determine scaling method */
    if (thumbnail_downscaler == RGUI_THUMB_SCALE_POINT)
    {
@@ -2933,6 +2985,8 @@ static bool rgui_downscale_thumbnail(
        * > Fastest method, minimal performance impact */
       uint32_t x_ratio = ((image_src->width  << 16) / image_dst->width);
       uint32_t y_ratio = ((image_src->height << 16) / image_dst->height);
+      if (rgui->image_scaler.streaming)
+         scaler_ctx_gen_reset(&rgui->image_scaler);
 
       for (y_dst = 0; y_dst < image_dst->height; y_dst++)
       {
@@ -2940,7 +2994,11 @@ static bool rgui_downscale_thumbnail(
          for (x_dst = 0; x_dst < image_dst->width; x_dst++)
          {
             unsigned x_src = (x_dst * x_ratio) >> 16;
-            image_dst->pixels[(y_dst * image_dst->width) + x_dst] = image_src->pixels[(y_src * image_src->width) + x_src];
+            uint32_t pixel = image_src->pixels[(y_src * image_src->width) + x_src];
+            /* Sample directly into the thumbnail's native buffer. */
+            native_pixels[(y_dst * image_dst->width) + x_dst] = dither
+               ? argb32_to_pixel_platform_format_dither(pixel, x_dst, y_dst)
+               : argb32_to_pixel_platform_format(pixel);
          }
       }
    }
@@ -2956,6 +3014,13 @@ static bool rgui_downscale_thumbnail(
       unsigned scale_height     = image_src->height;
       uint32_t *box_buf         = NULL;
       unsigned f;
+      struct rgui_thumbnail_native output;
+      struct rgui_thumbnail_box_rows box;
+      bool box_rows = false;
+      bool native_done;
+      bool reuse_scaler;
+      enum scaler_type scaler_type = thumbnail_downscaler == RGUI_THUMB_SCALE_SINC
+         ? SCALER_TYPE_SINC : SCALER_TYPE_BILINEAR;
 
       /* Decimate first while doing so does not undershoot the
        * target, so the filter below runs at its minimum kernel
@@ -2967,7 +3032,29 @@ static bool rgui_downscale_thumbnail(
       {
          unsigned box_dims;
 
-         if ((box_buf = rgui_downscale_box(scale_src,
+         /* Exact integer reductions need neither a boxed ARGB image nor
+          * a scaler output image: average and quantize into native pixels. */
+         if (scale_width / f == image_dst->width &&
+             scale_height / f == image_dst->height)
+         {
+            rgui_downscale_box_to(scale_src,
+                  VIDEO_SCALE_PACK(scale_width, scale_height), f,
+                  NULL, native_pixels, dither);
+            return true;
+         }
+
+         if (image_dst->width <= RGUI_MAX_FB_WIDTH && scale_height / f > 0 &&
+             scale_width / f <= ARRAY_SIZE(rgui->image_scaler_row))
+         {
+            box.src = scale_src;
+            box.dims = VIDEO_SCALE_PACK(scale_width, scale_height);
+            box.factor = f;
+            box.row = rgui->image_scaler_row;
+            box_rows = true;
+            scale_width /= f;
+            scale_height /= f;
+         }
+         else if ((box_buf = rgui_downscale_box(scale_src,
                VIDEO_SCALE_PACK(scale_width, scale_height), f, &box_dims)))
          {
             scale_src    = box_buf;
@@ -2975,6 +3062,16 @@ static bool rgui_downscale_thumbnail(
             scale_height = VIDEO_SCALE_H(box_dims);
          }
       }
+
+      /* Only the bounded streaming cache survives an image. Its coefficients
+       * depend on geometry/filter, not the source pixels or native packing. */
+      reuse_scaler = rgui->image_scaler.streaming && rgui->image_scaler.frame_arena
+         && rgui->image_scaler.filter_arena
+         && rgui->image_scaler.in_width == (int)scale_width
+         && rgui->image_scaler.in_height == (int)scale_height
+         && rgui->image_scaler.out_width == (int)image_dst->width
+         && rgui->image_scaler.out_height == (int)image_dst->height
+         && rgui->image_scaler.scaler_type == scaler_type;
 
       rgui->image_scaler.in_width    = scale_width;
       rgui->image_scaler.in_height   = scale_height;
@@ -2986,15 +3083,11 @@ static bool rgui_downscale_thumbnail(
       rgui->image_scaler.out_stride  = image_dst->width * sizeof(uint32_t);
       rgui->image_scaler.out_fmt     = SCALER_FMT_ARGB8888;
 
-      rgui->image_scaler.scaler_type = (thumbnail_downscaler == RGUI_THUMB_SCALE_SINC)
-            ? SCALER_TYPE_SINC
-            : SCALER_TYPE_BILINEAR;
+      rgui->image_scaler.scaler_type = scaler_type;
 
-      /* This reset is redundant, since scaler_ctx_gen_filter()
-       * calls it - but do it anyway in case the
-       * scaler_ctx_gen_filter() internals ever change... */
-      scaler_ctx_gen_reset(&rgui->image_scaler);
-      if (!scaler_ctx_gen_filter(&rgui->image_scaler))
+      if (!reuse_scaler && !(image_dst->width <= RGUI_MAX_FB_WIDTH &&
+            scaler_ctx_gen_filter_stream(&rgui->image_scaler)) &&
+          !scaler_ctx_gen_filter(&rgui->image_scaler))
       {
          /* Could be leftovers if scaler_ctx_gen_filter()
           * fails, so reset just in case... */
@@ -3003,11 +3096,61 @@ static bool rgui_downscale_thumbnail(
          return false;
       }
 
-      scaler_ctx_scale(&rgui->image_scaler, image_dst->pixels, scale_src);
+      output.pixels = native_pixels;
+      output.dither = dither;
+      if (rgui->image_scaler.streaming)
+      {
+         if (!box_rows)
+         {
+            box.src = scale_src;
+            box.dims = VIDEO_SCALE_PACK(scale_width, scale_height);
+            box.factor = 1;
+            box.row = rgui->image_scaler_row;
+         }
+         native_done = scaler_ctx_scale_stream_rows(&rgui->image_scaler,
+               rgui->image_scaler_row, sizeof(rgui->image_scaler_row),
+               rgui_thumbnail_box_row, &box, rgui_thumbnail_native_row, &output);
+      }
+      else native_done = box_rows
+         ? scaler_ctx_scale_rows_from(&rgui->image_scaler, rgui->image_scaler_row,
+               sizeof(rgui->image_scaler_row), rgui_thumbnail_box_row, &box,
+               rgui_thumbnail_native_row, &output)
+         : scaler_ctx_scale_rows(&rgui->image_scaler, rgui->image_scaler_row,
+               RGUI_MAX_FB_WIDTH * sizeof(uint32_t), scale_src,
+               rgui_thumbnail_native_row, &output);
+      if (!native_done)
+      {
+         /* Retain the full-frame fallback if a row-fed context is unsupported. */
+         if (rgui->image_scaler.streaming && !scaler_ctx_gen_filter(&rgui->image_scaler))
+         {
+            free(box_buf);
+            return false;
+         }
+         if (box_rows)
+         {
+            unsigned box_dims;
+            box_buf = rgui_downscale_box(box.src, box.dims, box.factor, &box_dims);
+            if (!box_buf)
+            {
+               scaler_ctx_gen_reset(&rgui->image_scaler);
+               return false;
+            }
+            scale_src = box_buf;
+         }
+         image_dst->pixels = (uint32_t*)calloc(image_dst->width * image_dst->height, sizeof(uint32_t));
+         if (image_dst->pixels)
+            scaler_ctx_scale(&rgui->image_scaler, image_dst->pixels, scale_src);
+         else
+         {
+            scaler_ctx_gen_reset(&rgui->image_scaler);
+            free(box_buf);
+            return false;
+         }
+      }
       free(box_buf);
-      /* Reset again - don't want to leave anything hanging around
-       * if the user switches back to nearest neighbour scaling */
-      scaler_ctx_gen_reset(&rgui->image_scaler);
+      /* Large fallback frames are transient; retain only the bounded cache. */
+      if (!rgui->image_scaler.streaming)
+         scaler_ctx_gen_reset(&rgui->image_scaler);
    }
 
    return true;
@@ -3053,7 +3196,7 @@ static void rgui_process_thumbnail(
             thumbnail->max_dims,
             menu_rgui_thumbnail_downscaler,
             image_src,
-            &image_resampled))
+            &image_resampled, thumbnail->data, dither))
       {
          if (image_resampled.pixels)
             free(image_resampled.pixels);
@@ -3070,6 +3213,9 @@ static void rgui_process_thumbnail(
    thumbnail->dims        = VIDEO_SCALE_PACK(image->width, image->height);
    thumb_width            = VIDEO_SCALE_W(thumbnail->dims);
    thumb_height           = VIDEO_SCALE_H(thumbnail->dims);
+
+   if (!image->pixels)
+      goto thumbnail_ready;
 
    /* Copy image to thumbnail buffer, performing pixel format conversion.
     * Iterate rows in the outer loop so the row-major source and
@@ -3090,6 +3236,7 @@ static void rgui_process_thumbnail(
       }
    }
 
+thumbnail_ready:
    thumbnail->is_valid    = true;
 
    /* Tell menu that a display update is required */
@@ -3163,14 +3310,15 @@ static bool rgui_media_present(void *user, const video_player_frame_t *frame)
    if (!frame->native || !frame->pixels) return false;
    image.pixels = (uint32_t*)frame->pixels;
    image.width = frame->width; image.height = frame->height; image.pix10 = false;
-   for (i = 0; i < 2; i++)
+   for (i = 0; i < (menu_media_music_supported(rgui->media_path) ? 1u : 2u); i++)
    {
       rgui_process_thumbnail(rgui, thumbnails[i], &queue_size,
             settings->uints.menu_rgui_thumbnail_downscaler,
             settings->bools.menu_rgui_thumbnail_dither, &image);
       strlcpy(thumbnails[i]->path, rgui->media_path, sizeof(thumbnails[i]->path));
    }
-   return rgui->fs_thumbnail.is_valid && rgui->mini_thumbnail.is_valid;
+   return rgui->fs_thumbnail.is_valid
+      && (menu_media_music_supported(rgui->media_path) || rgui->mini_thumbnail.is_valid);
 }
 
 static bool rgui_media_state(void *user, int64_t now, gfx_media_playback_state_t *state)
@@ -3273,6 +3421,9 @@ RGUI_NOINLINE static void rgui_media_update(rgui_t *rgui, unsigned dims)
       && ((rgui->flags & RGUI_FLAG_SHOW_FULLSCREEN_THUMBNAIL)
             || settings->bools.menu_rgui_inline_thumbnails
             || menu_media_controls_settings_active(&rgui->media));
+   if (menu_media_music_supported(rgui->media_requested_path)
+         && !(rgui->flags & RGUI_FLAG_SHOW_FULLSCREEN_THUMBNAIL)
+         && !menu_media_controls_settings_active(&rgui->media)) wanted = false;
    once = menu_media_controls_continuous(&rgui->media,
          (rgui->flags & RGUI_FLAG_SHOW_FULLSCREEN_THUMBNAIL) != 0);
    gfx_media_cpu_reap();
@@ -3285,10 +3436,22 @@ RGUI_NOINLINE static void rgui_media_update(rgui_t *rgui, unsigned dims)
          gfx_anim_preview_t *session;
          bool gpu = rgui_media_gpu_supported();
          strlcpy(rgui->media_path, rgui->media_requested_path, sizeof(rgui->media_path));
-         if (gpu)
-            gfx_thumbnail_request_file(rgui->media_path, &rgui->media_gpu, 0);
-         session = rgui->media_gpu.anim_sess ? NULL
-            : gfx_anim_preview_open(rgui->media_path, -1);
+#ifdef HAVE_AUDIOMIXER
+         if (menu_media_music_supported(rgui->media_path))
+         {
+            session = NULL;
+            if (gpu)
+               gfx_thumbnail_request_music_file(rgui->media_path, &rgui->media_gpu);
+            else
+               rgui->media_player = gfx_media_cpu_new_music(rgui->media_path, rgui_media_present, rgui);
+         }
+         else
+#endif
+         {
+            if (gpu) gfx_thumbnail_request_file(rgui->media_path, &rgui->media_gpu, 0);
+            session = rgui->media_gpu.anim_sess ? NULL
+               : gfx_anim_preview_open(rgui->media_path, -1);
+         }
          if (session)
          {
             rgui->media_player = gfx_media_cpu_new(session, rgui_media_present, rgui, 0);
@@ -3311,7 +3474,7 @@ RGUI_NOINLINE static void rgui_media_update(rgui_t *rgui, unsigned dims)
          }
       }
    }
-   if (rgui->media_gpu.anim_sess)
+   if (rgui->media_gpu.anim_sess || rgui->media_gpu.music_player)
    {
       gfx_thumbnail_set_repeat(&rgui->media_gpu, !once);
       gfx_thumbnail_animate(&rgui->media_gpu, now);
@@ -3322,7 +3485,8 @@ RGUI_NOINLINE static void rgui_media_update(rgui_t *rgui, unsigned dims)
             && !menu_input_dialog_get_display_kb())
       {
          target.user = rgui;
-         target.identity = rgui->media_gpu.anim_sess;
+         target.identity = rgui->media_gpu.music_player
+            ? rgui->media_gpu.music_player : rgui->media_gpu.anim_sess;
          target.state = rgui_media_state; target.pause = rgui_media_pause;
          target.seek = rgui_media_seek;
       }
@@ -3387,7 +3551,7 @@ RGUI_NOINLINE static void rgui_media_update(rgui_t *rgui, unsigned dims)
    {
       rgui_media_gpu_view_t draw;
       memset(&draw, 0, sizeof(draw));
-      draw.visible = wanted && rgui->media_gpu.anim_sess
+      draw.visible = wanted && (rgui->media_gpu.anim_sess || rgui->media_gpu.music_player)
          && !(rgui->flags & RGUI_FLAG_SHOW_SCREENSAVER)
          && !menu_input_dialog_get_display_kb()
          && retro_atomic_load_acquire_int(&rgui->media_gpu.status)
@@ -5560,11 +5724,13 @@ static void rgui_render_messagebox(
          rgui_blit_line(rgui, fb_width, text_x, text_y, msg,
                rgui->colors.normal_color, rgui->colors.shadow_color);
 
+         /* Both the path offset and its glyph count are bounded by
+          * wrapped_message, whose size fits the rectangle API. */
          if (path)
             rgui_color_rect(frame_buf_data, fb_dims,
-                  text_x + (path - msg) * rgui->font_width_stride,
+                  text_x + (unsigned)(path - msg) * rgui->font_width_stride,
                   text_y + VIDEO_SCALE_H(rgui->font_dims),
-                  utf8len(path) * rgui->font_width_stride - 1, 1,
+                  (unsigned)utf8len(path) * rgui->font_width_stride - 1, 1,
                   rgui->colors.normal_color);
 
          /* Centred between the heading's glyphs and the next line */
@@ -5758,7 +5924,7 @@ RGUI_NOINLINE static void rgui_render_osk(
    int osk_ptr                    = menu_st->osk_ptr;
    char **osk_grid                = menu_st->osk_grid;
    const char *input_str          = menu_input_dialog_get_buffer();
-   const char *input_label        = menu_st->input_dialog_kb_label;
+   const char *input_label        = input_driver_text_entry_label();
    /* A system keyboard panel is up and owns text entry: draw the
     * label and the entry field, but not a second set of keys on top
     * of it. The grid is not iterated in that state either, so
@@ -8317,6 +8483,7 @@ static void rgui_free(void *data)
 
    rgui_media_close(rgui, false);
    rgui_camera_close(rgui);
+   scaler_ctx_gen_reset(&rgui->image_scaler);
    free(rgui->camera_row);
    rgui->camera_row     = NULL;
    rgui->camera_row_len = 0;
@@ -8824,7 +8991,9 @@ static void rgui_scan_selected_entry_thumbnail(rgui_t *rgui, bool force_load)
       file_list_t *stack = MENU_LIST_GET(menu_list, 0);
       if (stack && stack->size && (item->type == FILE_TYPE_IMAGEVIEWER
                || item->type == FILE_TYPE_IMAGE || type == IMAGE_TYPE_MP4
-               || type == IMAGE_TYPE_WEBM)
+               || type == IMAGE_TYPE_WEBM
+               || ((rgui->flags & RGUI_FLAG_SHOW_FULLSCREEN_THUMBNAIL)
+                  && menu_media_music_supported(item->path)))
             && gfx_thumbnail_set_content_image(menu_st->thumbnail_path_data,
                stack->list[stack->size - 1].path, item->path))
       {
@@ -8857,7 +9026,9 @@ static void rgui_scan_selected_entry_thumbnail(rgui_t *rgui, bool force_load)
    if (has_thumbnail)
    {
       enum image_type_enum type = image_texture_get_type(menu_st->thumbnail_path_data->right_path);
-      if (type == IMAGE_TYPE_MP4 || type == IMAGE_TYPE_WEBM)
+      if (type == IMAGE_TYPE_MP4 || type == IMAGE_TYPE_WEBM
+            || ((rgui->flags & RGUI_FLAG_SHOW_FULLSCREEN_THUMBNAIL)
+               && menu_media_music_supported(menu_st->thumbnail_path_data->right_path)))
          strlcpy(rgui->media_requested_path, menu_st->thumbnail_path_data->right_path,
                sizeof(rgui->media_requested_path));
    }
@@ -9426,6 +9597,8 @@ static int rgui_environ(
 
    switch (type)
    {
+      case MENU_ENVIRON_QUERY_FULLSCREEN_THUMBNAILS:
+         return (rgui->flags & RGUI_FLAG_SHOW_FULLSCREEN_THUMBNAIL) ? 0 : -1;
       case MENU_ENVIRON_ENABLE_MOUSE_CURSOR:
          rgui->flags              |=  RGUI_FLAG_SHOW_MOUSE;
          p_disp->flags            |=  GFX_DISP_FLAG_FB_DIRTY;
@@ -10006,12 +10179,14 @@ static enum menu_action rgui_parse_menu_entry_action(
       file_list_t *list = MENU_LIST_GET_SELECTION(menu_st->entries.list, 0);
       if (list && menu_st->selection_ptr < list->size
             && (list->list[menu_st->selection_ptr].type == FILE_TYPE_IMAGE
-               || list->list[menu_st->selection_ptr].type == FILE_TYPE_IMAGEVIEWER))
+               || list->list[menu_st->selection_ptr].type == FILE_TYPE_IMAGEVIEWER
+               || menu_media_music_supported(list->list[menu_st->selection_ptr].path)))
       {
          bool fullscreen = (rgui->flags & RGUI_FLAG_SHOW_FULLSCREEN_THUMBNAIL) != 0;
          /* OK views only viewer content; an image pick keeps its action */
          bool viewable   = list->list[menu_st->selection_ptr].type
-            == FILE_TYPE_IMAGEVIEWER;
+            == FILE_TYPE_IMAGEVIEWER
+            || menu_media_music_supported(list->list[menu_st->selection_ptr].path);
          if (action == MENU_ACTION_START || action == MENU_ACTION_SELECT
                || (action == MENU_ACTION_OK && !fullscreen && viewable)
                || (action == MENU_ACTION_CANCEL && fullscreen))

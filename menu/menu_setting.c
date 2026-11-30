@@ -84,6 +84,7 @@
 
 #include "../camera/camera_driver.h"
 #include "../gfx/gfx_animation.h"
+#include "../gfx/gfx_thumbnail_results.h"
 #ifdef HAVE_GFX_WIDGETS
 #include "../gfx/gfx_widgets.h"
 #endif
@@ -1246,6 +1247,29 @@ static int setting_bind_action_start(rarch_setting_t *setting)
    return 0;
 }
 
+/* No key, mouse button or controller input bound, a hotkey's
+ * controllers' own included. */
+int menu_setting_bind_clear(rarch_setting_t *setting)
+{
+   unsigned id;
+   struct retro_keybind *keybind;
+
+   if (!setting || setting->type != ST_BIND)
+      return -1;
+   id = setting->bind_type - MENU_SETTINGS_BIND_BEGIN;
+   if (!(keybind = input_config_bind_edit(setting->index_offset, id)))
+      return -1;
+   input_keyboard_mapping_bits(0, RETRO_KEYBIND_KEY(keybind));
+   RETRO_KEYBIND_SET_KEY(keybind, RETROK_UNKNOWN);
+   RETRO_KEYBIND_SET_MBUTTON(keybind, NO_BTN);
+   keybind->joykey  = NO_BTN;
+   keybind->joyaxis = AXIS_NONE;
+   if (id >= RARCH_FIRST_META_KEY)
+      input_config_plays_as_clear_hotkey(id);
+   config_get_ptr()->flags |= SETTINGS_FLG_MODIFIED;
+   return 0;
+}
+
 static size_t setting_get_string_representation_hex_and_uint(
       rarch_setting_t *setting, char *s, size_t len)
 {
@@ -1851,7 +1875,7 @@ static size_t setting_get_string_representation_st_bind(rarch_setting_t *setting
       input_config_get_bind_auto(index_offset, id);
    _len         = input_config_get_bind_string(settings, s, keybind,
          auto_bind, input_config_bind_names(index_offset, id),
-         input_autoconf_bind_names(index_offset, id), len);
+         input_autoconf_bind_names(index_offset, id), true, len);
    /* a hotkey's, then the controllers' own */
    if (id >= RARCH_FIRST_META_KEY && _len < len)
       _len     += input_config_plays_as_hotkey_string(id, s + _len,
@@ -7440,10 +7464,51 @@ unsigned libretro_device_get_size(unsigned *devices, size_t devices_size, unsign
    return types;
 }
 
+void menu_setting_libretro_device_set(unsigned port, unsigned device)
+{
+   retro_ctx_controller_info_t pad;
+   input_config_set_device(port, device);
+   pad.port   = port;
+   pad.device = device;
+   core_set_controller_port_device(&pad);
+}
+
+const char *menu_setting_libretro_device_name(unsigned port,
+      unsigned device)
+{
+   const struct retro_controller_description *desc = NULL;
+   const char *name              = NULL;
+   rarch_system_info_t *sys_info = &runloop_state_get_ptr()->system;
+   if (port < sys_info->ports.size)
+      desc = libretro_find_controller_description(
+            &sys_info->ports.data[port], device);
+   if (desc)
+      name = desc->desc;
+   if (!name)
+   {
+      /* Find generic name. */
+      switch (device)
+      {
+         case RETRO_DEVICE_NONE:
+            name = msg_hash_to_str(MENU_ENUM_LABEL_VALUE_NONE);
+            break;
+         case RETRO_DEVICE_JOYPAD:
+            name = msg_hash_to_str(MENU_ENUM_LABEL_VALUE_RETROPAD);
+            break;
+         case RETRO_DEVICE_ANALOG:
+            name = msg_hash_to_str(MENU_ENUM_LABEL_VALUE_RETROPAD_WITH_ANALOG);
+            break;
+         default:
+            name = msg_hash_to_str(MENU_ENUM_LABEL_VALUE_UNKNOWN);
+            break;
+      }
+   }
+   return name ? name : "";
+}
+
 static int setting_action_left_libretro_device_type(
       rarch_setting_t *setting, size_t idx, bool wraparound)
 {
-   retro_ctx_controller_info_t pad;
    unsigned current_device, current_idx, i, devices[128],
             types = 0, port = 0;
    struct menu_state *menu_st     = menu_state_get_ptr();
@@ -7471,12 +7536,7 @@ static int setting_action_left_libretro_device_type(
    /* NOLINTNEXTLINE(clang-analyzer-core.DivideZero) */
    current_device = devices[(current_idx + types - 1) % types];
 
-   input_config_set_device(port, current_device);
-
-   pad.port   = port;
-   pad.device = current_device;
-
-   core_set_controller_port_device(&pad);
+   menu_setting_libretro_device_set(port, current_device);
 
    menu_st->flags            |=  MENU_ST_FLAG_PREVENT_POPULATE
                               |  MENU_ST_FLAG_ENTRIES_NEED_REFRESH;
@@ -8973,45 +9033,10 @@ static size_t setting_get_string_representation_uint_libretro_device(
       rarch_setting_t *setting,
       char *s, size_t len)
 {
-   unsigned index_offset, device;
-   const struct retro_controller_description *desc = NULL;
-   const char *name              = NULL;
-   rarch_system_info_t *sys_info = &runloop_state_get_ptr()->system;
    if (!setting)
       return 0;
-   index_offset                = setting->index_offset;
-   device                      = input_config_get_device(index_offset);
-   if (sys_info)
-   {
-      if (index_offset < sys_info->ports.size)
-         desc = libretro_find_controller_description(
-               &sys_info->ports.data[index_offset],
-               device);
-   }
-   if (desc)
-      name = desc->desc;
-   if (!name)
-   {
-      /* Find generic name. */
-      switch (device)
-      {
-         case RETRO_DEVICE_NONE:
-            name = msg_hash_to_str(MENU_ENUM_LABEL_VALUE_NONE);
-            break;
-         case RETRO_DEVICE_JOYPAD:
-            name = msg_hash_to_str(MENU_ENUM_LABEL_VALUE_RETROPAD);
-            break;
-         case RETRO_DEVICE_ANALOG:
-            name = msg_hash_to_str(MENU_ENUM_LABEL_VALUE_RETROPAD_WITH_ANALOG);
-            break;
-         default:
-            name = msg_hash_to_str(MENU_ENUM_LABEL_VALUE_UNKNOWN);
-            break;
-      }
-   }
-   if (name && *name)
-      return strlcpy(s, name, len);
-   return 0;
+   return strlcpy(s, menu_setting_libretro_device_name(setting->index_offset,
+         input_config_get_device(setting->index_offset)), len);
 }
 
 static size_t setting_get_string_representation_uint_analog_dpad_mode(
@@ -10430,20 +10455,11 @@ static int setting_action_start_custom_vp_height(rarch_setting_t *setting)
 
 static int setting_action_start_libretro_device_type(rarch_setting_t *setting)
 {
-   retro_ctx_controller_info_t pad;
-   unsigned port = 0;
-
    if (!setting || setting_generic_action_start_default(setting) != 0)
       return -1;
 
-   port             = setting->index_offset;
-
-   input_config_set_device(port, RETRO_DEVICE_JOYPAD);
-
-   pad.port         = port;
-   pad.device       = RETRO_DEVICE_JOYPAD;
-
-   core_set_controller_port_device(&pad);
+   menu_setting_libretro_device_set(setting->index_offset,
+         RETRO_DEVICE_JOYPAD);
 
    return 0;
 }
@@ -10546,7 +10562,6 @@ static int setting_action_right_analog_dpad_mode(
 static int setting_action_right_libretro_device_type(
       rarch_setting_t *setting, size_t idx, bool wraparound)
 {
-   retro_ctx_controller_info_t pad;
    unsigned current_device, current_idx, i, devices[128],
             types = 0, port = 0;
    struct menu_state *menu_st     = menu_state_get_ptr();
@@ -10571,12 +10586,7 @@ static int setting_action_right_libretro_device_type(
    /* NOLINTNEXTLINE(clang-analyzer-core.DivideZero) */
    current_device = devices[(current_idx + 1) % types];
 
-   input_config_set_device(port, current_device);
-
-   pad.port   = port;
-   pad.device = current_device;
-
-   core_set_controller_port_device(&pad);
+   menu_setting_libretro_device_set(port, current_device);
 
    menu_st->flags            |=  MENU_ST_FLAG_PREVENT_POPULATE
                               |  MENU_ST_FLAG_ENTRIES_NEED_REFRESH;
@@ -11228,15 +11238,12 @@ static void write_handler_logging_verbosity(rarch_setting_t *setting)
 
    rarch_cmd                    = write_handler_get_cmd(setting);
 
-   /* The framework has already written the bound flag when this
+   /* The framework has already written the bound copy when this
     * runs, so the freshly written value names the transition the
-    * person asked for. Reading verbosity_is_enabled() here - the
-    * same memory, post-write - took every transition backwards: the
-    * flag snapped back on each press and the log file churned in
-    * the opposite direction of the display. verbosity_enable() and
-    * verbosity_disable() re-assert the flag idempotently and carry
-    * the console attach/detach side effect the direct write skips,
-    * which is what keeps verbosity_get_ptr()'s binding honest. */
+    * person asked for; verbosity_is_enabled() still holds the old
+    * one. verbosity_enable() and verbosity_disable() carry it to the
+    * flag the logging threads read and attach or detach the console,
+    * which the direct write skips. */
    if (*setting->value.target.boolean)
    {
       settings_t *settings = config_get_ptr();
@@ -12071,6 +12078,7 @@ static void general_write_handler(rarch_setting_t *setting)
 #endif
          break;
       case MENU_ENUM_LABEL_VIDEO_WINDOW_OPACITY:
+      case MENU_ENUM_LABEL_VIDEO_WINDOWED_VRR_WORKAROUND:
          video_display_server_set_window_opacity(settings->uints.video_window_opacity);
          break;
       case MENU_ENUM_LABEL_VIDEO_WINDOW_SHOW_DECORATIONS:
@@ -12373,6 +12381,14 @@ static void general_write_handler(rarch_setting_t *setting)
          /* Reset wallpaper by menu context rebuild */
          menu_driver_context_rebuild();
          break;
+#ifdef HAVE_XMB
+      case MENU_ENUM_LABEL_XMB_RIBBON_ENABLE:
+         {
+            struct menu_state *menu_st = menu_state_get_ptr();
+            menu_st->flags            |= MENU_ST_FLAG_ENTRIES_NEED_REFRESH;
+         }
+         break;
+#endif
 #if HAVE_CLOUDSYNC
       case MENU_ENUM_LABEL_CLOUD_SYNC_DRIVER:
          {
@@ -12421,6 +12437,10 @@ static void general_write_handler(rarch_setting_t *setting)
             video_st->current_video->suppress_screensaver(video_st->data,
                   settings->bools.ui_suspend_screensaver_enable);
          }
+         break;
+      case MENU_ENUM_LABEL_PLAYLIST_THUMBNAIL_OTHER_REGIONS:
+         gfx_thumbnail_results_set_other_regions(
+               settings->bools.playlist_thumbnail_other_regions);
          break;
       default:
          /* Special cases */
@@ -15882,10 +15902,15 @@ static void settings_build_main_menu(
 
             ADD_DESC(mm_desc_10);
 
+#ifdef HAVE_PYROWAVE
+      /* PyroWave's LAN settings live here and need no recorder */
+            ADD_DESC(mm_desc_11);
+#else
       if (string_is_not_equal(settings->arrays.record_driver, "null"))
       {
             ADD_DESC(mm_desc_11);
       }
+#endif
 
             ADD_DESC(mm_desc_12);
 #ifdef HAVE_LAKKA

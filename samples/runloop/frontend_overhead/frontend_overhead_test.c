@@ -93,6 +93,9 @@
 #include <features/features_cpu.h>
 #include <time/rtime.h>
 #include <rthreads/rthreads.h>
+#ifdef HAVE_THREADS
+#include <rthreads/retro_eventcount.h>
+#endif
 #include <retro_timers.h>
 #include "../../../runloop.h"
 #include "../../../runahead.h"
@@ -113,6 +116,10 @@
 #include "../../../input/input_remapping.h"
 #include "../../../tasks/tasks_internal.h"
 #include "../../../menu/menu_driver.h"
+#include "../../../core_instance.h"
+#include <retro_atomic.h>
+
+#include "harness_core_entries.h"
 
 #define FRAME_US_LIMIT   1000.0
 #define HEAP_FRAMES      300
@@ -2979,6 +2986,26 @@ static void np_send(int fd, const struct sockaddr_in *to,
    sendto(fd, (const char*)&m, sizeof(m), 0,
          (const struct sockaddr*)to, sizeof(*to));
 }
+
+/* The same message from a sender of the other byte order. */
+static uint32_t np_swap32(uint32_t x)
+{
+   return (x << 24) | ((x & 0xff00) << 8) | ((x >> 8) & 0xff00) | (x >> 24);
+}
+
+static void np_send_swapped(int fd, const struct sockaddr_in *to,
+      int device, int index, int id, int state)
+{
+   struct remote_message m;
+   memset(&m, 0, sizeof(m));
+   m.device = (int)np_swap32((uint32_t)device);
+   m.index  = (int)np_swap32((uint32_t)index);
+   m.id     = (int)np_swap32((uint32_t)id);
+   m.state  = (uint16_t)((((unsigned)state & 0xff) << 8)
+            | (((unsigned)state >> 8) & 0xff));
+   sendto(fd, (const char*)&m, sizeof(m), 0,
+         (const struct sockaddr*)to, sizeof(*to));
+}
 #endif
 
 /* Network RetroPad: a controller sent over UDP by another RetroArch. */
@@ -3053,6 +3080,31 @@ static void lane_network_retropad(void)
    trace_last(&seen, axes);
    CHECK((seen & (A | B)) == B,
          "network pad: a release did not arrive, or a stray message let a control go");
+
+   /* negative ids and indices are not ours either: an analog index of
+    * -2 lands index*2+id on the first user's buttons, an id of -1 on
+    * another user's, and a joypad id of -1 is a negative shift */
+   {
+      input_remote_state_t before = input_st->remote_st_ptr;
+      np_send(fd, &to, RETRO_DEVICE_ANALOG, -2, 0, 0xffff);
+      np_send(fd, &to, RETRO_DEVICE_ANALOG, 0, -1, 0x7fff);
+      np_send(fd, &to, RETRO_DEVICE_JOYPAD, 0, -1, 1);
+      run_loop_frames(2);
+      trace_last(&seen, axes);
+      CHECK(!memcmp(&before, &input_st->remote_st_ptr, sizeof(before))
+            && (seen & (A | B)) == B && axes[0] == 12345,
+            "network pad: a negative id or index changed the pad's state");
+   }
+
+   /* a sender of the other byte order is heard as well */
+   np_send_swapped(fd, &to, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_A, 1);
+   np_send_swapped(fd, &to, RETRO_DEVICE_ANALOG, 0, RETRO_DEVICE_ID_ANALOG_X, 0x1234);
+   run_loop_frames(2);
+   trace_last(&seen, axes);
+   CHECK((seen & (A | B)) == (A | B) && axes[0] == 0x1234,
+         "network pad: a sender of the other byte order was not heard");
+   np_send_swapped(fd, &to, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_A, 0);
+   run_loop_frames(2);
 
    /* a burst longer than one poll takes (but not than the socket
     * holds): it ends up where it ended */
@@ -3138,6 +3190,8 @@ done:
    if (failures == had)
       printf("[pass] network pad: messages sent together arrive together;"
             " what is held stays held; a stray message changes nothing;"
+            " a negative id or index changes nothing;"
+            " a sender of the other byte order is heard;"
             " a burst ends where it ended; First Sender Only keeps to the"
             " first device; a button of it counts as a first press\n");
 #else
@@ -10470,6 +10524,1275 @@ static void lane_play_time(void)
       printf("[pass] play time counted, no more than the time that passed\n");
 }
 
+/* Run-ahead's second instance is a copy of the core that a task makes,
+ * so it attaches some frames after run-ahead starts. From the frame it
+ * attaches it must be the run-ahead frames ahead of the first instance,
+ * with no input change or pause to resync it; and a core that takes no
+ * state before it has run (MUST_INITIALIZE) must keep run-ahead on.
+ * The frame it attaches on shows one frame, like any other. Each
+ * instance counts its frames in its own state. */
+#define SECOND_AHEAD 2
+
+static void lane_runahead_second_instance(void)
+{
+#if !defined(HAVE_RUNAHEAD) || !defined(HAVE_DYNAMIC) || defined(_WIN32)
+   printf("[skip] run-ahead second instance: needs run-ahead, dynamic cores and dlopen\n");
+#else
+   unsigned had                = failures;
+   settings_t *settings        = config_get_ptr();
+   runloop_state_t *runloop_st = runloop_state_get_ptr();
+   bool     saved_on           = settings->bools.run_ahead_enabled;
+   bool     saved_second       = settings->bools.run_ahead_secondary_instance;
+   bool     saved_hide         = settings->bools.run_ahead_hide_warnings;
+   unsigned saved_frames       = settings->uints.run_ahead_frames;
+   void    *core;
+   long   (*first)(void);
+   void   (*must_initialize)(int);
+   int      pass;
+
+   if (   !(core = dlopen(core_path_g, RTLD_NOW))
+       || !(first = (long (*)(void))dlsym(core, "harness_core_frame_number"))
+       || !(must_initialize = (void (*)(int))dlsym(core, "harness_core_must_initialize")))
+   {
+      CHECK(false, "run-ahead second instance: the harness core's entry points");
+      return;
+   }
+   CHECK(!(runloop_get_flags() & RUNLOOP_FLAG_PAUSED) && !menu_is_up(),
+         "run-ahead second instance: the loop is not running the core");
+
+   for (pass = 0; pass < 2; pass++)
+   {
+      const char *what     = pass ? "MUST_INITIALIZE core" : "plain core";
+      long      (*second)(void) = NULL;
+      long        f        = 0;
+      long        s        = 0;
+      unsigned    i        = 0;
+      uint64_t    shown    = 0;
+      unsigned    waited;
+      char        why[256];
+
+      if (pass)
+      {
+         /* the copy takes the mode at load, the running core now */
+         setenv("HARNESS_CORE_MUST_INITIALIZE", "1", 1);
+         must_initialize(1);
+      }
+      runahead_clear_variables(runloop_st);
+      /* an input change resyncs it, and one an earlier lane made is
+       * still marked */
+      runloop_st->flags &= ~RUNLOOP_FLAG_INPUT_IS_DIRTY;
+      settings->bools.run_ahead_enabled            = true;
+      settings->bools.run_ahead_secondary_instance = true;
+      settings->bools.run_ahead_hide_warnings      = true;
+      settings->uints.run_ahead_frames             = SECOND_AHEAD;
+
+      for (waited = 0; waited < 3000 && !runloop_st->secondary_lib_handle; waited++)
+      {
+         shown = video_state_get_ptr()->frame_count;
+         runloop_iterate();
+         task_queue_check();
+      }
+      snprintf(why, sizeof(why), "run-ahead second instance, %s: it did not attach in %u frames",
+            what, waited);
+      CHECK(runloop_st->secondary_lib_handle != NULL, why);
+      if (runloop_st->secondary_lib_handle)
+      {
+         shown = video_state_get_ptr()->frame_count - shown;
+         snprintf(why, sizeof(why), "run-ahead second instance, %s: the frame it attached on"
+               " showed %u frame(s), not 1", what, (unsigned)shown);
+         CHECK(shown == 1, why);
+         second = (long (*)(void))dlsym(runloop_st->secondary_lib_handle,
+               "harness_core_frame_number");
+      }
+
+      /* the frame it attached on, and the frames after it */
+      if (second)
+      {
+         for (i = 0; i < 5; i++)
+         {
+            f = first();
+            s = second();
+            if (s != f + SECOND_AHEAD)
+               break;
+            runloop_iterate();
+            task_queue_check();
+         }
+         snprintf(why, sizeof(why), "run-ahead second instance, %s: %u frame(s) after it"
+               " attached the first instance is at frame %ld and the second at %ld, not %ld",
+               what, i, f, s, f + SECOND_AHEAD);
+         CHECK(i == 5, why);
+         printf("[info] run-ahead second instance, %s: attached after %u frames,"
+               " then %ld frames ahead\n", what, waited, s - f);
+      }
+      snprintf(why, sizeof(why), "run-ahead second instance, %s: run-ahead turned itself off",
+            what);
+      CHECK(runloop_get_flags() & RUNLOOP_FLAG_RUNAHEAD_AVAILABLE, why);
+
+      settings->bools.run_ahead_enabled            = saved_on;
+      settings->bools.run_ahead_secondary_instance = saved_second;
+      settings->bools.run_ahead_hide_warnings      = saved_hide;
+      settings->uints.run_ahead_frames             = saved_frames;
+      runahead_secondary_core_destroy(runloop_st);
+      if (pass)
+      {
+         must_initialize(0);
+         unsetenv("HARNESS_CORE_MUST_INITIALIZE");
+      }
+   }
+   run_loop_frames(5);
+   if (failures == had)
+      printf("[pass] run-ahead second instance: %d frames ahead from the frame it attached\n",
+            SECOND_AHEAD);
+#endif
+}
+
+#if defined(HAVE_RUNAHEAD) && defined(HAVE_DYNAMIC) && !defined(_WIN32)
+/* The copy can run on a worker, which a busy machine holds back for
+ * any number of passes here. */
+#define RUNAHEAD_WAIT_USEC 30000000
+
+static bool any_task(retro_task_t *task, void *data)
+{
+   (void)task;
+   (void)data;
+   return true;
+}
+
+static void runahead_wait_tasks(void)
+{
+   task_finder_data_t queued;
+   retro_time_t until = cpu_features_get_time_usec() + RUNAHEAD_WAIT_USEC;
+
+   queued.func     = any_task;
+   queued.userdata = NULL;
+   while (task_queue_find(&queued) && cpu_features_get_time_usec() < until)
+   {
+      task_queue_check();
+      retro_sleep(1);
+   }
+}
+
+static void runahead_wait_attach(runloop_state_t *runloop_st, bool menu_asks)
+{
+   retro_time_t until = cpu_features_get_time_usec() + RUNAHEAD_WAIT_USEC;
+
+   while (   !runloop_st->secondary_lib_handle
+          && cpu_features_get_time_usec() < until)
+   {
+      if (menu_asks)
+         command_event(CMD_EVENT_LOAD_SECOND_CORE, NULL);
+      runloop_iterate();
+      task_queue_check();
+   }
+}
+#endif
+
+/* A second instance that refuses its state turns run-ahead off. It must
+ * still close with the content, and the next content must get one of
+ * its own rather than the one that refused. */
+static void lane_runahead_err_second_instance(void)
+{
+#if !defined(HAVE_RUNAHEAD) || !defined(HAVE_DYNAMIC) || defined(_WIN32)
+   printf("[skip] run-ahead error: needs run-ahead, dynamic cores and dlopen\n");
+#else
+   unsigned had                = failures;
+   settings_t *settings        = config_get_ptr();
+   runloop_state_t *runloop_st = runloop_state_get_ptr();
+   bool     saved_on           = settings->bools.run_ahead_enabled;
+   bool     saved_second       = settings->bools.run_ahead_secondary_instance;
+   bool     saved_hide         = settings->bools.run_ahead_hide_warnings;
+   unsigned saved_frames       = settings->uints.run_ahead_frames;
+   char    *copy_path          = NULL;
+   void    *core;
+   long   (*first)(void);
+   long   (*second)(void)      = NULL;
+   long     f                  = 0;
+   long     s                  = 0;
+   unsigned i;
+   char     why[256];
+
+   if (   !(core = dlopen(core_path_g, RTLD_NOW))
+       || !(first = (long (*)(void))dlsym(core, "harness_core_frame_number")))
+   {
+      CHECK(false, "run-ahead error: the harness core's entry points");
+      return;
+   }
+
+   /* the copy takes the mode at load, the running core keeps taking states */
+   setenv("HARNESS_CORE_REFUSE_STATES", "1", 1);
+   runahead_clear_variables(runloop_st);
+   runloop_st->flags &= ~RUNLOOP_FLAG_INPUT_IS_DIRTY;
+   settings->bools.run_ahead_enabled            = true;
+   settings->bools.run_ahead_secondary_instance = true;
+   settings->bools.run_ahead_hide_warnings      = true;
+   settings->uints.run_ahead_frames             = SECOND_AHEAD;
+
+   runahead_wait_attach(runloop_st, false);
+   CHECK(runloop_st->secondary_lib_handle != NULL,
+         "run-ahead error: the second instance did not attach");
+   if (runloop_st->secondary_library_path)
+      copy_path = strdup(runloop_st->secondary_library_path);
+   for (i = 0; i < 5 && (runloop_get_flags() & RUNLOOP_FLAG_RUNAHEAD_AVAILABLE); i++)
+      runloop_iterate();
+   CHECK(!(runloop_get_flags() & RUNLOOP_FLAG_RUNAHEAD_AVAILABLE),
+         "run-ahead error: a second instance that refuses its state left run-ahead on");
+
+   /* the content closes: what core_unload_game() calls */
+   runloop_st->current_core.retro_unload_game();
+   CHECK(runloop_st->secondary_lib_handle == NULL,
+         "run-ahead error: the second instance outlived its content");
+   CHECK(!copy_path || !path_is_valid(copy_path),
+         "run-ahead error: the second instance's core copy outlived its content");
+   free(copy_path);
+
+   /* the next content starts as command_event_finish_content_deinit()
+    * leaves it */
+   unsetenv("HARNESS_CORE_REFUSE_STATES");
+   runahead_clear_variables(runloop_st);
+   runloop_st->flags &= ~RUNLOOP_FLAG_INPUT_IS_DIRTY;
+   runahead_wait_attach(runloop_st, false);
+   if (runloop_st->secondary_lib_handle)
+      second = (long (*)(void))dlsym(runloop_st->secondary_lib_handle,
+            "harness_core_frame_number");
+   if (second)
+   {
+      run_frames(3);
+      f = first();
+      s = second();
+   }
+   snprintf(why, sizeof(why), "run-ahead error: on the next content the second instance"
+         " is at frame %ld and the first at %ld, not %d ahead", s, f, SECOND_AHEAD);
+   CHECK(second && s == f + SECOND_AHEAD, why);
+   CHECK(runloop_get_flags() & RUNLOOP_FLAG_RUNAHEAD_AVAILABLE,
+         "run-ahead error: on the next content run-ahead turned itself off");
+
+   settings->bools.run_ahead_enabled            = saved_on;
+   settings->bools.run_ahead_secondary_instance = saved_second;
+   settings->bools.run_ahead_hide_warnings      = saved_hide;
+   settings->uints.run_ahead_frames             = saved_frames;
+   runahead_secondary_core_destroy(runloop_st);
+   run_loop_frames(5);
+   if (failures == had)
+      printf("[pass] run-ahead error: the second instance closes with its content\n");
+#endif
+}
+
+/* After run-ahead fails at its start (a core with no states), the menu
+ * can still make a second instance (CMD_EVENT_LOAD_SECOND_CORE). It
+ * must close with the content too. */
+static void lane_runahead_menu_second_instance(void)
+{
+#if !defined(HAVE_RUNAHEAD) || !defined(HAVE_DYNAMIC) || defined(_WIN32)
+   printf("[skip] run-ahead menu second instance: needs run-ahead, dynamic cores and dlopen\n");
+#else
+   unsigned had                = failures;
+   settings_t *settings        = config_get_ptr();
+   runloop_state_t *runloop_st = runloop_state_get_ptr();
+   bool     saved_on           = settings->bools.run_ahead_enabled;
+   bool     saved_second       = settings->bools.run_ahead_secondary_instance;
+   bool     saved_hide         = settings->bools.run_ahead_hide_warnings;
+   unsigned saved_frames       = settings->uints.run_ahead_frames;
+   char    *copy_path          = NULL;
+   void    *core;
+   long   (*first)(void);
+   long   (*second)(void)      = NULL;
+   void   (*no_states)(int);
+   long     f                  = 0;
+   long     s                  = 0;
+   unsigned i;
+   char     why[256];
+
+   if (   !(core = dlopen(core_path_g, RTLD_NOW))
+       || !(first = (long (*)(void))dlsym(core, "harness_core_frame_number"))
+       || !(no_states = (void (*)(int))dlsym(core, "harness_core_no_states")))
+   {
+      CHECK(false, "run-ahead menu second instance: the harness core's entry points");
+      return;
+   }
+
+   /* the previous content closes */
+   runloop_st->current_core.retro_unload_game();
+   no_states(1);
+   runahead_clear_variables(runloop_st);
+   runloop_st->flags &= ~RUNLOOP_FLAG_INPUT_IS_DIRTY;
+   settings->bools.run_ahead_enabled            = true;
+   settings->bools.run_ahead_secondary_instance = true;
+   settings->bools.run_ahead_hide_warnings      = true;
+   settings->uints.run_ahead_frames             = SECOND_AHEAD;
+   for (i = 0; i < 5 && (runloop_get_flags() & RUNLOOP_FLAG_RUNAHEAD_AVAILABLE); i++)
+      runloop_iterate();
+   CHECK(!(runloop_get_flags() & RUNLOOP_FLAG_RUNAHEAD_AVAILABLE),
+         "run-ahead menu second instance: a core with no states left run-ahead on");
+   CHECK(runloop_st->secondary_lib_handle == NULL,
+         "run-ahead menu second instance: run-ahead made a second instance for a core with no states");
+
+   /* the menu's copy takes the mode at load, so a stale one refuses
+    * the next content's state */
+   setenv("HARNESS_CORE_REFUSE_STATES", "1", 1);
+   runahead_wait_attach(runloop_st, true);
+   CHECK(runloop_st->secondary_lib_handle != NULL,
+         "run-ahead menu second instance: the menu's second instance did not attach");
+   if (runloop_st->secondary_library_path)
+      copy_path = strdup(runloop_st->secondary_library_path);
+
+   /* the content closes: what core_unload_game() calls */
+   runloop_st->current_core.retro_unload_game();
+   CHECK(runloop_st->secondary_lib_handle == NULL,
+         "run-ahead menu second instance: the second instance outlived its content");
+   CHECK(!copy_path || !path_is_valid(copy_path),
+         "run-ahead menu second instance: the second instance's core copy outlived its content");
+   free(copy_path);
+
+   /* the next content, with states */
+   unsetenv("HARNESS_CORE_REFUSE_STATES");
+   no_states(0);
+   runahead_clear_variables(runloop_st);
+   runloop_st->flags &= ~RUNLOOP_FLAG_INPUT_IS_DIRTY;
+   runahead_wait_attach(runloop_st, false);
+   if (runloop_st->secondary_lib_handle)
+      second = (long (*)(void))dlsym(runloop_st->secondary_lib_handle,
+            "harness_core_frame_number");
+   if (second)
+   {
+      run_frames(3);
+      f = first();
+      s = second();
+   }
+   snprintf(why, sizeof(why), "run-ahead menu second instance: on the next content the second"
+         " instance is at frame %ld and the first at %ld, not %d ahead", s, f, SECOND_AHEAD);
+   CHECK(second && s == f + SECOND_AHEAD, why);
+   CHECK(runloop_get_flags() & RUNLOOP_FLAG_RUNAHEAD_AVAILABLE,
+         "run-ahead menu second instance: on the next content run-ahead turned itself off");
+
+   settings->bools.run_ahead_enabled            = saved_on;
+   settings->bools.run_ahead_secondary_instance = saved_second;
+   settings->bools.run_ahead_hide_warnings      = saved_hide;
+   settings->uints.run_ahead_frames             = saved_frames;
+   runahead_secondary_core_destroy(runloop_st);
+   run_loop_frames(5);
+   if (failures == had)
+      printf("[pass] run-ahead menu second instance: it closes with its content\n");
+#endif
+}
+
+/* A copy the menu started that has not attached when the content
+ * closes goes with the content too. */
+static void lane_runahead_menu_pending_copy(void)
+{
+#if !defined(HAVE_RUNAHEAD) || !defined(HAVE_DYNAMIC) || defined(_WIN32)
+   printf("[skip] run-ahead menu pending copy: needs run-ahead, dynamic cores and dlopen\n");
+#else
+   unsigned had                = failures;
+   settings_t *settings        = config_get_ptr();
+   runloop_state_t *runloop_st = runloop_state_get_ptr();
+   bool     saved_on           = settings->bools.run_ahead_enabled;
+   bool     saved_second       = settings->bools.run_ahead_secondary_instance;
+   bool     saved_hide         = settings->bools.run_ahead_hide_warnings;
+   unsigned saved_frames       = settings->uints.run_ahead_frames;
+   const char *tmp             = getenv("TMPDIR");
+   task_finder_data_t queued;
+   void    *core;
+   long   (*first)(void);
+   long   (*second)(void)      = NULL;
+   void   (*no_states)(int);
+   long     f                  = 0;
+   long     s                  = 0;
+   unsigned i;
+   char     copy_path[1024];
+   char     why[256];
+
+   if (   !(core = dlopen(core_path_g, RTLD_NOW))
+       || !(first = (long (*)(void))dlsym(core, "harness_core_frame_number"))
+       || !(no_states = (void (*)(int))dlsym(core, "harness_core_no_states")))
+   {
+      CHECK(false, "run-ahead menu pending copy: the harness core's entry points");
+      return;
+   }
+   queued.func     = any_task;
+   queued.userdata = NULL;
+   /* where the copy task writes it */
+   snprintf(copy_path, sizeof(copy_path), "%s/retroarch_temp/%s",
+         (tmp && *tmp) ? tmp : "/tmp", path_basename(core_path_g));
+
+   /* the previous content closes */
+   runloop_st->current_core.retro_unload_game();
+   no_states(1);
+   runahead_clear_variables(runloop_st);
+   runloop_st->flags &= ~RUNLOOP_FLAG_INPUT_IS_DIRTY;
+   settings->bools.run_ahead_enabled            = true;
+   settings->bools.run_ahead_secondary_instance = true;
+   settings->bools.run_ahead_hide_warnings      = true;
+   settings->uints.run_ahead_frames             = SECOND_AHEAD;
+   for (i = 0; i < 5 && (runloop_get_flags() & RUNLOOP_FLAG_RUNAHEAD_AVAILABLE); i++)
+      runloop_iterate();
+   CHECK(!(runloop_get_flags() & RUNLOOP_FLAG_RUNAHEAD_AVAILABLE),
+         "run-ahead menu pending copy: a core with no states left run-ahead on");
+   CHECK(!path_is_valid(copy_path) && !task_queue_find(&queued),
+         "run-ahead menu pending copy: a core copy or a task was there before the menu's");
+
+   /* the menu's first pick only starts the copy */
+   command_event(CMD_EVENT_LOAD_SECOND_CORE, NULL);
+   CHECK(!runloop_st->secondary_lib_handle && task_queue_find(&queued),
+         "run-ahead menu pending copy: the menu did not start a copy");
+
+   /* the content closes before it attaches: what core_unload_game() calls */
+   runloop_st->current_core.retro_unload_game();
+   runahead_wait_tasks();
+   CHECK(!task_queue_find(&queued),
+         "run-ahead menu pending copy: the copy task did not finish");
+   CHECK(!path_is_valid(copy_path),
+         "run-ahead menu pending copy: the core copy outlived its content");
+   /* the next content's pick starts a copy of its own */
+   command_event(CMD_EVENT_LOAD_SECOND_CORE, NULL);
+   CHECK(!runloop_st->secondary_lib_handle,
+         "run-ahead menu pending copy: the copy made for the closed content attached to the next");
+
+   /* the next content, with states */
+   no_states(0);
+   runahead_clear_variables(runloop_st);
+   runloop_st->flags &= ~RUNLOOP_FLAG_INPUT_IS_DIRTY;
+   runahead_wait_attach(runloop_st, false);
+   if (runloop_st->secondary_lib_handle)
+      second = (long (*)(void))dlsym(runloop_st->secondary_lib_handle,
+            "harness_core_frame_number");
+   if (second)
+   {
+      run_frames(3);
+      f = first();
+      s = second();
+   }
+   snprintf(why, sizeof(why), "run-ahead menu pending copy: on the next content the second"
+         " instance is at frame %ld and the first at %ld, not %d ahead", s, f, SECOND_AHEAD);
+   CHECK(second && s == f + SECOND_AHEAD, why);
+   CHECK(runloop_get_flags() & RUNLOOP_FLAG_RUNAHEAD_AVAILABLE,
+         "run-ahead menu pending copy: on the next content run-ahead turned itself off");
+
+   settings->bools.run_ahead_enabled            = saved_on;
+   settings->bools.run_ahead_secondary_instance = saved_second;
+   settings->bools.run_ahead_hide_warnings      = saved_hide;
+   settings->uints.run_ahead_frames             = saved_frames;
+   runahead_secondary_core_destroy(runloop_st);
+   run_loop_frames(5);
+   if (failures == had)
+      printf("[pass] run-ahead menu pending copy: it is dropped with its content\n");
+#endif
+}
+
+/* A staged content switch closes the old core frames before the next
+ * one inits, and the menu can ask for a second instance in between. */
+static void lane_runahead_menu_no_core(void)
+{
+#if !defined(HAVE_RUNAHEAD) || !defined(HAVE_DYNAMIC) || defined(_WIN32)
+   printf("[skip] run-ahead menu no core: needs run-ahead, dynamic cores and dlopen\n");
+#else
+   unsigned had                = failures;
+   settings_t *settings        = config_get_ptr();
+   runloop_state_t *runloop_st = runloop_state_get_ptr();
+   bool     saved_on           = settings->bools.run_ahead_enabled;
+   bool     saved_second       = settings->bools.run_ahead_secondary_instance;
+   bool     saved_hide         = settings->bools.run_ahead_hide_warnings;
+   unsigned saved_frames       = settings->uints.run_ahead_frames;
+   char    *copy_path          = NULL;
+   enum rarch_core_type saved_type;
+   struct retro_core_t live;
+   unsigned i;
+
+   /* the old content closes and its core goes */
+   runloop_st->current_core.retro_unload_game();
+   runahead_clear_variables(runloop_st);
+   runloop_st->flags &= ~RUNLOOP_FLAG_INPUT_IS_DIRTY;
+   settings->bools.run_ahead_enabled            = true;
+   settings->bools.run_ahead_secondary_instance = true;
+   settings->bools.run_ahead_hide_warnings      = true;
+   settings->uints.run_ahead_frames             = SECOND_AHEAD;
+   live = runloop_st->current_core;
+   memset(&runloop_st->current_core, 0, sizeof(runloop_st->current_core));
+
+   /* any copy task gets to finish between the two picks */
+   for (i = 0; i < 2; i++)
+   {
+      command_event(CMD_EVENT_LOAD_SECOND_CORE, NULL);
+      runahead_wait_tasks();
+   }
+   CHECK(!runloop_st->original_retro_unload && !runloop_st->original_retro_deinit,
+         "run-ahead menu no core: closing hooks went in with no core loaded");
+   CHECK(   !runloop_st->original_retro_unload
+         || runloop_st->original_retro_unload
+            != (function_t)runloop_st->current_core.retro_unload_game,
+         "run-ahead menu no core: the unload hook was saved as its own original");
+   CHECK(   !runloop_st->original_retro_deinit
+         || runloop_st->original_retro_deinit
+            != (function_t)runloop_st->current_core.retro_deinit,
+         "run-ahead menu no core: the deinit hook was saved as its own original");
+   CHECK(!runloop_st->secondary_lib_handle,
+         "run-ahead menu no core: a second instance attached with no core loaded");
+   if (runloop_st->secondary_lib_handle)
+      runahead_secondary_core_destroy(runloop_st);
+
+   /* what the closed content left does not speak for the next one */
+   saved_type                 = runloop_st->last_core_type;
+   runloop_st->last_core_type = CORE_TYPE_DUMMY;
+   command_event(CMD_EVENT_LOAD_SECOND_CORE, NULL);
+   runloop_st->last_core_type = saved_type;
+   CHECK(runloop_get_flags() & RUNLOOP_FLAG_RUNAHEAD_SECONDARY_CORE_AVAILABLE,
+         "run-ahead menu no core: the closed content turned the next one's second instance off");
+
+   /* the next core's init */
+   runloop_st->current_core = live;
+   runahead_clear_variables(runloop_st);
+   runloop_st->flags &= ~RUNLOOP_FLAG_INPUT_IS_DIRTY;
+   runahead_wait_attach(runloop_st, false);
+   CHECK(runloop_st->secondary_lib_handle != NULL,
+         "run-ahead menu no core: the next content's second instance did not attach");
+   CHECK(   runloop_st->original_retro_unload == (function_t)live.retro_unload_game
+         && runloop_st->original_retro_deinit == (function_t)live.retro_deinit,
+         "run-ahead menu no core: the saved originals are not the core's own functions");
+   if (runloop_st->secondary_library_path)
+      copy_path = strdup(runloop_st->secondary_library_path);
+
+   /* a hook that is its own original would never return */
+   if (   (function_t)runloop_st->current_core.retro_unload_game
+       != runloop_st->original_retro_unload)
+      runloop_st->current_core.retro_unload_game();
+   CHECK(runloop_st->secondary_lib_handle == NULL,
+         "run-ahead menu no core: the next content's second instance outlived it");
+   CHECK(!copy_path || !path_is_valid(copy_path),
+         "run-ahead menu no core: the next content's core copy outlived it");
+   CHECK(   runloop_st->current_core.retro_unload_game == live.retro_unload_game
+         && runloop_st->current_core.retro_deinit      == live.retro_deinit,
+         "run-ahead menu no core: the core does not close through its own functions");
+   free(copy_path);
+
+   /* a failure above stays out of the lanes after this one */
+   runahead_secondary_core_destroy(runloop_st);
+   runloop_st->original_retro_unload          = NULL;
+   runloop_st->original_retro_deinit          = NULL;
+   runloop_st->current_core.retro_unload_game = live.retro_unload_game;
+   runloop_st->current_core.retro_deinit      = live.retro_deinit;
+
+   settings->bools.run_ahead_enabled            = saved_on;
+   settings->bools.run_ahead_secondary_instance = saved_second;
+   settings->bools.run_ahead_hide_warnings      = saved_hide;
+   settings->uints.run_ahead_frames             = saved_frames;
+   run_loop_frames(5);
+   if (failures == had)
+      printf("[pass] run-ahead menu no core: the hooks wait for the next core\n");
+#endif
+}
+
+/* Which instance each call from the core is the frontend's for. In
+ * instance mode (HARNESS_INSTANCE) this lane runs alone: each of the
+ * harness core's entry points logs its own string first through the
+ * log callback it was handed, and the probe in each body the core calls
+ * records the slot of the function the core called. */
+#if defined(DEBUG) && defined(HAVE_DYNAMIC) && !defined(_WIN32)
+#define HARNESS_INSTANCE_LANE 1
+#endif
+
+#ifdef HARNESS_INSTANCE_LANE
+enum instance_who
+{
+   INSTANCE_NONE = 0,
+   INSTANCE_MAIN,
+   INSTANCE_COPY,
+   INSTANCE_OTHER
+};
+
+static const char *const instance_who_name[] = { "none", "MAIN", "COPY", "other" };
+
+enum instance_phase
+{
+   INSTANCE_PHASE_ANY = 0,
+   INSTANCE_PHASE_PAUSED
+};
+
+#define HARNESS_ENTRY_NAME(name) #name,
+static const char *const instance_entry_name[HARNESS_ENTRY_COUNT] = {
+   HARNESS_CORE_ENTRIES(HARNESS_ENTRY_NAME)
+};
+#undef HARNESS_ENTRY_NAME
+
+#define INSTANCE_RECORDS     4096
+/* a bound on the background save, whose frames follow the machine's
+ * speed */
+#define INSTANCE_SAVE_FRAMES 2000
+
+struct instance_record
+{
+   const char *body;
+   const void *detail;
+   const struct retro_core_t *given;
+   bool on_main;
+   int phase;
+   retro_atomic_int_t written;
+};
+
+static struct instance_record instance_records[INSTANCE_RECORDS];
+static retro_atomic_int_t instance_records_next;
+static retro_atomic_int_t instance_records_full;
+/* the lane step the records are made in, for a row that needs one */
+static retro_atomic_int_t instance_phase;
+#ifdef HAVE_THREADS
+static uintptr_t instance_main_thread;
+/* notified on each record, for a lane waiting on another thread's */
+static retro_eventcount_t instance_records_ec;
+static bool instance_records_ec_ok;
+#endif
+
+/* Each image's entry strings, read while it is loaded. */
+static const char *instance_fmt[INSTANCE_OTHER][HARNESS_ENTRY_COUNT];
+
+struct instance_row
+{
+   const char *name;
+   int entry;                 /* HARNESS_ENTRY_*, or -1 for a body */
+   const char *body;
+   enum instance_who image;   /* entry rows */
+   enum instance_who given;   /* body rows */
+   bool off_main;
+   int phase;                 /* INSTANCE_PHASE_ANY: any step */
+};
+
+#define INSTANCE_MAIN_ENTRY(e) \
+   { #e, HARNESS_ENTRY_##e, NULL, INSTANCE_MAIN, INSTANCE_MAIN, false }
+#define INSTANCE_COPY_ENTRY(e) \
+   { #e " (copy)", HARNESS_ENTRY_##e, NULL, INSTANCE_COPY, INSTANCE_COPY, \
+      false }
+#define INSTANCE_MAIN_BODY(b) \
+   { b, -1, b, INSTANCE_NONE, INSTANCE_MAIN, false }
+#define INSTANCE_COPY_BODY(b) \
+   { b " (copy)", -1, b, INSTANCE_NONE, INSTANCE_COPY, false }
+
+static const struct instance_row instance_rows[] = {
+   INSTANCE_MAIN_ENTRY(set_environment),
+   INSTANCE_MAIN_ENTRY(init),
+   INSTANCE_MAIN_ENTRY(load_game),
+   INSTANCE_MAIN_ENTRY(set_video_refresh),
+   INSTANCE_MAIN_ENTRY(set_audio_sample),
+   INSTANCE_MAIN_ENTRY(set_audio_sample_batch),
+   INSTANCE_MAIN_ENTRY(set_input_poll),
+   INSTANCE_MAIN_ENTRY(set_input_state),
+   INSTANCE_MAIN_ENTRY(get_system_info),
+   INSTANCE_MAIN_ENTRY(get_system_av_info),
+   INSTANCE_MAIN_ENTRY(run),
+   INSTANCE_MAIN_ENTRY(serialize_size),
+   INSTANCE_MAIN_ENTRY(serialize),
+#ifdef HAVE_THREADS
+   /* the background save's task thread */
+   { "serialize off main", HARNESS_ENTRY_serialize, NULL,
+      INSTANCE_MAIN, INSTANCE_MAIN, true },
+#endif
+   INSTANCE_MAIN_ENTRY(unserialize),
+   INSTANCE_MAIN_ENTRY(reset),
+   INSTANCE_MAIN_ENTRY(set_controller_port_device),
+   INSTANCE_MAIN_ENTRY(get_memory_data),
+   INSTANCE_MAIN_ENTRY(get_memory_size),
+   INSTANCE_MAIN_ENTRY(cheat_reset),
+   INSTANCE_MAIN_ENTRY(cheat_set),
+   INSTANCE_MAIN_ENTRY(frame_time),
+   INSTANCE_MAIN_ENTRY(audio_buffer_status),
+   INSTANCE_MAIN_ENTRY(options_update_display),
+   INSTANCE_MAIN_ENTRY(keyboard),
+   INSTANCE_MAIN_ENTRY(disk_get_num_images),
+   INSTANCE_MAIN_ENTRY(disk_get_image_index),
+   INSTANCE_MAIN_BODY("video"),
+   { "video (paused)", -1, "video", INSTANCE_NONE, INSTANCE_MAIN, false,
+      INSTANCE_PHASE_PAUSED },
+   INSTANCE_MAIN_BODY("audio_sample"),
+   INSTANCE_MAIN_BODY("audio_batch"),
+   INSTANCE_MAIN_BODY("input_poll"),
+   INSTANCE_MAIN_BODY("input_state"),
+   INSTANCE_MAIN_BODY("env"),
+   INSTANCE_MAIN_BODY("log"),
+   INSTANCE_MAIN_BODY("rumble"),
+   INSTANCE_MAIN_BODY("sensor_set"),
+   INSTANCE_MAIN_BODY("sensor_get"),
+   INSTANCE_MAIN_BODY("led"),
+#ifdef HAVE_THREADS
+   /* called only on the audio thread */
+   { "audio_callback", HARNESS_ENTRY_audio_callback, NULL,
+      INSTANCE_MAIN, INSTANCE_MAIN, true },
+   INSTANCE_MAIN_ENTRY(audio_set_state),
+   /* from a thread the core started */
+   { "log_thread off main", HARNESS_ENTRY_log_thread, NULL,
+      INSTANCE_MAIN, INSTANCE_MAIN, true },
+#endif
+   INSTANCE_MAIN_ENTRY(unload_game),
+   INSTANCE_MAIN_ENTRY(deinit),
+   INSTANCE_MAIN_ENTRY(destructor),
+#ifdef CORE_INSTANCE_HAVE_SHADOW
+   INSTANCE_COPY_ENTRY(set_environment),
+   INSTANCE_COPY_ENTRY(init),
+   INSTANCE_COPY_ENTRY(load_game),
+   INSTANCE_COPY_ENTRY(set_video_refresh),
+   INSTANCE_COPY_ENTRY(set_audio_sample),
+   INSTANCE_COPY_ENTRY(set_audio_sample_batch),
+   INSTANCE_COPY_ENTRY(set_input_poll),
+   INSTANCE_COPY_ENTRY(set_input_state),
+   INSTANCE_COPY_ENTRY(set_controller_port_device),
+   INSTANCE_COPY_ENTRY(unserialize),
+   INSTANCE_COPY_ENTRY(run),
+   INSTANCE_COPY_ENTRY(keyboard),
+   INSTANCE_COPY_ENTRY(unload_game),
+   INSTANCE_COPY_ENTRY(deinit),
+   INSTANCE_COPY_ENTRY(destructor),
+#ifdef HAVE_THREADS
+   /* the copy's own thread: the copy's whatever thread calls */
+   { "log_thread off main (copy)", HARNESS_ENTRY_log_thread, NULL,
+      INSTANCE_COPY, INSTANCE_COPY, true },
+#endif
+   /* none for input: the copy's run gets run-ahead's null poll and the
+    * last input */
+   INSTANCE_COPY_BODY("video"),
+   INSTANCE_COPY_BODY("audio_sample"),
+   INSTANCE_COPY_BODY("audio_batch"),
+   INSTANCE_COPY_BODY("env"),
+   INSTANCE_COPY_BODY("log"),
+   INSTANCE_COPY_BODY("rumble"),
+   INSTANCE_COPY_BODY("sensor_set"),
+   INSTANCE_COPY_BODY("sensor_get"),
+   INSTANCE_COPY_BODY("led")
+#endif
+};
+
+/* Called on any thread. A record equal to one made before is dropped:
+ * the checks read only what differs, and every frame would add its
+ * own. */
+static void instance_probe(const char *body, const void *detail,
+      const struct retro_core_t *given)
+{
+   struct instance_record *rec;
+   int phase = retro_atomic_load_acquire_int(&instance_phase);
+   int n     = retro_atomic_load_acquire_int(&instance_records_next);
+   int i;
+   bool on_main;
+#ifdef HAVE_THREADS
+   on_main = sthread_get_current_thread_id() == instance_main_thread;
+#else
+   on_main = true;
+#endif
+   if (n > INSTANCE_RECORDS)
+      n = INSTANCE_RECORDS;
+   for (i = 0; i < n; i++)
+   {
+      rec = &instance_records[i];
+      if (     retro_atomic_load_acquire_int(&rec->written)
+            && rec->body    == body
+            && rec->detail  == detail
+            && rec->given   == given
+            && rec->on_main == on_main
+            && rec->phase   == phase)
+         return;
+   }
+   i = retro_atomic_fetch_add_int(&instance_records_next, 1);
+   if (i >= INSTANCE_RECORDS)
+   {
+      retro_atomic_store_release_int(&instance_records_full, 1);
+      return;
+   }
+   rec          = &instance_records[i];
+   rec->body    = body;
+   rec->detail  = detail;
+   rec->given   = given;
+   rec->on_main = on_main;
+   rec->phase   = phase;
+   retro_atomic_store_release_int(&rec->written, 1);
+#ifdef HAVE_THREADS
+   if (instance_records_ec_ok)
+      retro_eventcount_notify(&instance_records_ec);
+#endif
+}
+
+static enum instance_who instance_who_of(const struct retro_core_t *inst)
+{
+   runloop_state_t *runloop_st = runloop_state_get_ptr();
+   if (!inst)
+      return INSTANCE_NONE;
+   if (inst == &runloop_st->current_core)
+      return INSTANCE_MAIN;
+#ifdef CORE_INSTANCE_HAVE_SHADOW
+   if (inst == &runloop_st->secondary_core)
+      return INSTANCE_COPY;
+#endif
+   return INSTANCE_OTHER;
+}
+
+static bool instance_read_image(enum instance_who who, void *handle)
+{
+   const char *const *fmt = (const char *const*)dlsym(handle,
+         "harness_core_entry_fmt");
+   if (!fmt)
+      return false;
+   memcpy(instance_fmt[who], fmt, sizeof(instance_fmt[who]));
+   return true;
+}
+
+/* Prints each distinct violation once. */
+static void instance_violation(const char *name, enum instance_who image,
+      bool on_main, enum instance_who given)
+{
+   static char shown[32][96];
+   static unsigned shown_count;
+   char line[96];
+   unsigned i;
+   snprintf(line, sizeof(line), "instance row %s%s%s: given %s",
+         name, image == INSTANCE_COPY ? " (copy)" : "",
+         on_main ? "" : " off main", instance_who_name[given]);
+   for (i = 0; i < shown_count; i++)
+      if (!strcmp(shown[i], line))
+         return;
+   if (shown_count < 32)
+      strlcpy(shown[shown_count++], line, sizeof(shown[0]));
+   fprintf(stderr, "FAIL: %s\n", line);
+   failures++;
+}
+
+static void instance_check_records(void)
+{
+   bool seen[ARRAY_SIZE(instance_rows)] = {0};
+   int n = retro_atomic_load_acquire_int(&instance_records_next);
+   int i;
+   unsigned r;
+
+   if (retro_atomic_load_acquire_int(&instance_records_full))
+   {
+      fprintf(stderr, "FAIL: records full\n");
+      failures++;
+   }
+   if (n > INSTANCE_RECORDS)
+      n = INSTANCE_RECORDS;
+
+   for (i = 0; i < n; i++)
+   {
+      struct instance_record *rec = &instance_records[i];
+      enum instance_who image     = INSTANCE_NONE;
+      enum instance_who given;
+      int entry                   = -1;
+
+      if (!retro_atomic_load_acquire_int(&rec->written))
+         continue;
+      given = instance_who_of(rec->given);
+
+      if (!strcmp(rec->body, "log"))
+      {
+         enum instance_who who;
+         int e;
+         for (who = INSTANCE_MAIN; who < INSTANCE_OTHER && entry < 0; who++)
+            for (e = 0; e < HARNESS_ENTRY_COUNT; e++)
+               if (instance_fmt[who][e] && rec->detail == instance_fmt[who][e])
+               {
+                  image = who;
+                  entry = e;
+                  break;
+               }
+      }
+
+      /* an image logs through its own slot's callback, from any thread */
+      if (entry >= 0 && given != image)
+         instance_violation(instance_entry_name[entry], image, rec->on_main,
+               given);
+
+      for (r = 0; r < ARRAY_SIZE(instance_rows); r++)
+      {
+         const struct instance_row *row = &instance_rows[r];
+         if (     seen[r]
+               || rec->on_main == row->off_main
+               || (row->phase && rec->phase != row->phase))
+            continue;
+         if (row->entry >= 0)
+            seen[r] = entry == row->entry && image == row->image
+               && given == row->given;
+         else
+            seen[r] = !strcmp(rec->body, row->body) && given == row->given;
+      }
+   }
+
+   for (r = 0; r < ARRAY_SIZE(instance_rows); r++)
+      if (!seen[r])
+      {
+         fprintf(stderr, "FAIL: not seen: %s\n", instance_rows[r].name);
+         failures++;
+      }
+}
+
+/* Stand-ins for a GPU core's context callbacks. */
+static unsigned instance_hw_resets, instance_hw_destroys;
+static struct retro_hw_render_interface instance_hw_iface;
+
+static void instance_hw_context_reset(void)
+{
+   instance_hw_resets++;
+}
+
+static void instance_hw_context_destroy(void)
+{
+   instance_hw_destroys++;
+}
+
+#if defined(HAVE_OPENGL)
+/* A context driver that kept its contexts says so as the driver starts. */
+static void *instance_hw_init_kept(const video_info_t *video)
+{
+   video_driver_cache_context_ack_set();
+   return video_null.init(video);
+}
+#endif
+
+/* lane_hw_context_restart's driver restart under a GPU core, then one
+ * that keeps the context while another interface is in front, so the
+ * core is destroyed and reset after all. */
+static void instance_hw_context_restarts(void)
+{
+   video_driver_state_t *video_st = video_state_get_ptr();
+#if defined(HAVE_OPENGL)
+   video_driver_t saved_driver;
+#ifdef HAVE_OPENGL_CORE
+   video_driver_t *hw_driver = &video_gl3;
+#else
+   video_driver_t *hw_driver = &video_gl2;
+#endif
+
+   saved_driver      = *hw_driver;
+   *hw_driver        = video_null;
+   hw_driver->ident  = saved_driver.ident;
+#endif
+
+   memset(&video_st->hw_render, 0, sizeof(video_st->hw_render));
+   video_st->hw_render.context_type    = RETRO_HW_CONTEXT_OPENGL;
+   video_st->hw_render.context_reset   = instance_hw_context_reset;
+   video_st->hw_render.context_destroy = instance_hw_context_destroy;
+   retro_atomic_store_release_int(&video_st->hw_context_type,
+         (int)RETRO_HW_CONTEXT_OPENGL);
+   instance_hw_resets = instance_hw_destroys = 0;
+
+   command_event(CMD_EVENT_REINIT, NULL);
+   run_loop_frames(2);
+   CHECK(instance_hw_destroys == 1 && instance_hw_resets == 1,
+         "core instances: a driver restart did not destroy and reset the core's context once");
+
+#if defined(HAVE_OPENGL)
+   video_st->hw_render.cache_context = true;
+   video_driver_hw_render_interface_note(&instance_hw_iface);
+   hw_driver->init = instance_hw_init_kept;
+   command_event(CMD_EVENT_REINIT, NULL);
+   run_loop_frames(2);
+   CHECK(instance_hw_destroys == 2 && instance_hw_resets == 2,
+         "core instances: a kept context under another interface was not destroyed and reset once");
+#endif
+
+   /* as the steps after this found it */
+   memset(&video_st->hw_render, 0, sizeof(video_st->hw_render));
+   retro_atomic_store_release_int(&video_st->hw_context_type,
+         (int)RETRO_HW_CONTEXT_NONE);
+   video_driver_restore_cached(config_get_ptr());
+   command_event(CMD_EVENT_REINIT, NULL);
+   run_loop_frames(2);
+#if defined(HAVE_OPENGL)
+   *hw_driver = saved_driver;
+#endif
+}
+
+#ifdef HAVE_THREADS
+/* a watchdog on the wait below, which ends on the record's event */
+#define INSTANCE_WAIT_USEC 10000000
+
+static bool instance_entry_recorded(int entry)
+{
+   int n = retro_atomic_load_acquire_int(&instance_records_next);
+   int i;
+   if (n > INSTANCE_RECORDS)
+      n = INSTANCE_RECORDS;
+   for (i = 0; i < n; i++)
+   {
+      struct instance_record *rec = &instance_records[i];
+      if (     retro_atomic_load_acquire_int(&rec->written)
+            && !strcmp(rec->body, "log")
+            && rec->detail == instance_fmt[INSTANCE_MAIN][entry])
+         return true;
+   }
+   return false;
+}
+
+/* Waits for a record of the main image's @entry, made on any thread. */
+static bool instance_wait_entry(int entry)
+{
+   retro_time_t deadline;
+   if (!instance_records_ec_ok)
+      return instance_entry_recorded(entry);
+   deadline = cpu_features_get_time_usec() + INSTANCE_WAIT_USEC;
+   for (;;)
+   {
+      int key = retro_eventcount_prepare_wait(&instance_records_ec);
+      retro_time_t left;
+      if (instance_entry_recorded(entry))
+      {
+         retro_eventcount_cancel_wait(&instance_records_ec);
+         return true;
+      }
+      left = deadline - cpu_features_get_time_usec();
+      if (left <= 0)
+      {
+         retro_eventcount_cancel_wait(&instance_records_ec);
+         return false;
+      }
+      retro_eventcount_commit_wait_timeout(&instance_records_ec, key, left);
+   }
+}
+#endif
+#endif
+
+/* Before any other thread starts: the probe is a plain static. */
+static void instance_mode_start(void)
+{
+#ifdef HARNESS_INSTANCE_LANE
+#ifdef HAVE_THREADS
+   instance_main_thread   = sthread_get_current_thread_id();
+   instance_records_ec_ok = retro_eventcount_init(&instance_records_ec);
+#endif
+   core_instance_set_probe(instance_probe);
+#endif
+#ifndef _WIN32
+   setenv("HARNESS_CORE_INSTANCE", "1", 1);
+#ifdef HAVE_THREADS
+   setenv("HARNESS_CORE_LOG_THREAD", "1", 1);
+#endif
+#endif
+}
+
+static void lane_core_instances(void)
+{
+#if !defined(DEBUG)
+   printf("[skip] core instances: needs DEBUG\n");
+#elif !defined(HARNESS_INSTANCE_LANE)
+   printf("[skip] core instances: needs dynamic cores and dlopen\n");
+#else
+   runloop_state_t *runloop_st = runloop_state_get_ptr();
+   settings_t *settings        = config_get_ptr();
+   unsigned had = failures;
+   unsigned i;
+   bool read;
+   bool updated;
+   void *core;
+   void *state;
+   char *info_dir;
+   struct retro_system_info sysinfo;
+   retro_ctx_serialize_info_t serial_info;
+   retro_ctx_controller_info_t pad;
+   retro_ctx_memory_info_t mem;
+   retro_ctx_cheat_info_t cheat;
+#ifdef HAVE_RUNAHEAD
+   bool     saved_on      = settings->bools.run_ahead_enabled;
+   bool     saved_second  = settings->bools.run_ahead_secondary_instance;
+   bool     saved_hide    = settings->bools.run_ahead_hide_warnings;
+   bool     saved_preempt = settings->bools.preemptive_frames_enable;
+   unsigned saved_frames  = settings->uints.run_ahead_frames;
+#endif
+#ifdef HAVE_REWIND
+   bool     saved_rewind  = settings->bools.rewind_enable;
+   char     rewind_msg[128];
+   unsigned rewind_time   = 0;
+#endif
+#ifdef HAVE_THREADS
+   audio_driver_t saved_audio = audio_null;
+   void (*audio_callback)(void);
+#endif
+
+   /* read now: the image goes with the unload */
+   core = dlopen(core_path_g, RTLD_NOW | RTLD_NOLOAD);
+   read = core && instance_read_image(INSTANCE_MAIN, core);
+   if (core)
+      dlclose(core);
+   if (!read)
+   {
+      CHECK(false, "core instances: the core's entry strings were not found");
+      return;
+   }
+
+   run_frames(5);
+
+   /* a paused frame sends the last one again */
+   command_event(CMD_EVENT_PAUSE, NULL);
+   retro_atomic_store_release_int(&instance_phase, INSTANCE_PHASE_PAUSED);
+   run_loop_frames(3);
+   retro_atomic_store_release_int(&instance_phase, INSTANCE_PHASE_ANY);
+   command_event(CMD_EVENT_UNPAUSE, NULL);
+
+   /* the frontend's own call, outside any entry */
+   runloop_environment_cb(RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE, &updated);
+
+   serial_info.size       = core_serialize_size();
+   state                  = malloc(serial_info.size);
+   serial_info.data       = state;
+   serial_info.data_const = state;
+   CHECK(state && core_serialize(&serial_info),
+         "core instances: core_serialize failed");
+   CHECK(state && core_unserialize(&serial_info),
+         "core instances: core_unserialize failed");
+   free(state);
+
+   core_reset();
+   pad.port   = 0;
+   pad.device = RETRO_DEVICE_JOYPAD;
+   core_set_controller_port_device(&pad);
+   mem.id     = RETRO_MEMORY_SAVE_RAM;
+   core_get_memory(&mem);
+   core_reset_cheat();
+   cheat.index   = 0;
+   cheat.enabled = true;
+   cheat.code    = "0";
+   core_set_cheat(&cheat);
+
+   /* the probe opens the running core only when its cache misses */
+   runloop_core_probe_cache_free();
+   info_dir = (char*)malloc(sizeof(settings->paths.path_libretro_info));
+   if (info_dir)
+      strlcpy(info_dir, settings->paths.path_libretro_info,
+            sizeof(settings->paths.path_libretro_info));
+   settings->paths.path_libretro_info[0] = '\0';
+   CHECK(libretro_get_system_info(core_path_g, &sysinfo, NULL),
+         "core instances: libretro_get_system_info failed");
+   if (info_dir)
+      strlcpy(settings->paths.path_libretro_info, info_dir,
+            sizeof(settings->paths.path_libretro_info));
+   free(info_dir);
+
+#ifdef HAVE_RUNAHEAD
+   /* run-ahead in one instance, then the preemptive frames */
+   runahead_clear_variables(runloop_st);
+   settings->bools.run_ahead_enabled            = true;
+   settings->bools.run_ahead_secondary_instance = false;
+   settings->bools.run_ahead_hide_warnings      = true;
+   settings->uints.run_ahead_frames             = 2;
+   run_loop_frames(10);
+   CHECK(runloop_get_flags() & RUNLOOP_FLAG_RUNAHEAD_AVAILABLE,
+         "core instances: run-ahead turned itself off");
+   settings->bools.run_ahead_enabled            = false;
+
+   settings->bools.preemptive_frames_enable     = true;
+   command_event(CMD_EVENT_PREEMPT_UPDATE, NULL);
+   CHECK(runloop_st->preempt_data != NULL,
+         "core instances: the preemptive frames did not start");
+   run_loop_frames(10);
+   settings->bools.preemptive_frames_enable     = saved_preempt;
+   command_event(CMD_EVENT_PREEMPT_UPDATE, NULL);
+   settings->bools.run_ahead_enabled            = saved_on;
+   settings->bools.run_ahead_secondary_instance = saved_second;
+   settings->bools.run_ahead_hide_warnings      = saved_hide;
+   settings->uints.run_ahead_frames             = saved_frames;
+#endif
+
+#ifdef HAVE_REWIND
+   settings->bools.rewind_enable = true;
+   command_event(CMD_EVENT_REWIND_INIT, NULL);
+   run_loop_frames(10);
+   CHECK(runloop_st->rewind_st.state != NULL,
+         "core instances: rewind did not start");
+   /* one step back, as the hotkey takes it */
+   CHECK(state_manager_check_rewind(&runloop_st->rewind_st,
+            &runloop_st->current_core, true,
+            settings->uints.rewind_granularity, false,
+            rewind_msg, sizeof(rewind_msg), &rewind_time),
+         "core instances: the rewind step did not rewind");
+   run_loop_frames(1);
+   settings->bools.rewind_enable = saved_rewind;
+   command_event(CMD_EVENT_REWIND_DEINIT, NULL);
+#endif
+
+   retroarch_ctl(RARCH_CTL_CORE_OPTION_UPDATE_DISPLAY, NULL);
+
+   input_keyboard_event(true, RETROK_a, 'a', 0, RETRO_DEVICE_KEYBOARD);
+   input_keyboard_event(false, RETROK_a, 0, 0, RETRO_DEVICE_KEYBOARD);
+
+   disk_control_get_num_images(&runloop_st->system.disk_control);
+   disk_control_get_image_index(&runloop_st->system.disk_control);
+
+   instance_hw_context_restarts();
+
+#ifdef HAVE_THREADS
+   /* The callback runs on the threaded wrapper's thread, which needs a
+    * device: the null driver gets the counting one. */
+   core           = dlopen(core_path_g, RTLD_NOW | RTLD_NOLOAD);
+   audio_callback = core
+      ? (void (*)(void))dlsym(core, "harness_core_audio_callback") : NULL;
+   if (core)
+      dlclose(core);
+   CHECK(audio_callback != NULL,
+         "core instances: the core's audio callback switch was not found");
+   if (audio_callback)
+   {
+      audio_callback();
+      run_frames(1); /* registers it */
+      audio_null.init               = avd_init;
+      audio_null.write              = avd_write;
+      audio_null.stop               = avd_true;
+      audio_null.start              = avd_start;
+      audio_null.alive              = avd_true;
+      audio_null.set_nonblock_state = avd_nonblock;
+      audio_null.free               = avd_free;
+      audio_null.use_float          = avd_float;
+      command_event(CMD_EVENT_AUDIO_REINIT, NULL);
+      command_event(CMD_EVENT_AUDIO_STOP, NULL);
+      command_event(CMD_EVENT_AUDIO_START, NULL);
+      run_frames(5);
+      CHECK(instance_wait_entry(HARNESS_ENTRY_audio_callback),
+            "core instances: the core's audio callback was not called");
+      /* down first: the wrapper's thread frees through the device */
+      driver_uninit(DRIVER_AUDIO_MASK, DRIVER_LIFETIME_RESET);
+      audio_null = saved_audio;
+      command_event(CMD_EVENT_AUDIO_REINIT, NULL);
+   }
+#endif
+
+   /* serialized on a task thread; no content, so the state is named
+    * here */
+   snprintf(runloop_st->name.savestate, sizeof(runloop_st->name.savestate),
+         "%s/instance.state", harness_dir_g);
+   set_save_state_in_background(true);
+   CHECK(command_event(CMD_EVENT_SAVE_STATE, NULL),
+         "core instances: the background save did not start");
+   for (i = 0; i < INSTANCE_SAVE_FRAMES && content_save_state_in_progress(NULL); i++)
+      run_loop_frames(1);
+   set_save_state_in_background(false);
+   runloop_st->name.savestate[0] = '\0';
+   CHECK(!content_save_state_in_progress(NULL),
+         "core instances: the background save did not finish");
+
+#ifdef CORE_INSTANCE_HAVE_SHADOW
+   /* run-ahead's second instance, from its attach to its destroy */
+   runahead_clear_variables(runloop_st);
+   runloop_st->flags &= ~RUNLOOP_FLAG_INPUT_IS_DIRTY;
+   settings->bools.run_ahead_enabled            = true;
+   settings->bools.run_ahead_secondary_instance = true;
+   settings->bools.run_ahead_hide_warnings      = true;
+   settings->uints.run_ahead_frames             = 2;
+   runahead_wait_attach(runloop_st, false);
+   CHECK(runloop_st->secondary_lib_handle
+         && instance_read_image(INSTANCE_COPY,
+            runloop_st->secondary_lib_handle),
+         "core instances: run-ahead's second instance did not attach");
+   run_loop_frames(10);
+   input_keyboard_event(true, RETROK_a, 'a', 0, RETRO_DEVICE_KEYBOARD);
+   input_keyboard_event(false, RETROK_a, 0, 0, RETRO_DEVICE_KEYBOARD);
+   settings->bools.run_ahead_enabled            = saved_on;
+   settings->bools.run_ahead_secondary_instance = saved_second;
+   settings->bools.run_ahead_hide_warnings      = saved_hide;
+   settings->uints.run_ahead_frames             = saved_frames;
+   runahead_secondary_core_destroy(runloop_st);
+#endif
+
+   /* the core closes a frame or more later, as a staged load does */
+   command_event(CMD_EVENT_UNLOAD_CORE, NULL);
+   for (i = 0; i < 60 && runloop_st->lib_handle; i++)
+      run_loop_frames(1);
+   CHECK(!runloop_st->lib_handle, "core instances: the core was not closed");
+
+   instance_check_records();
+   if (failures == had)
+      printf("[pass] core instances: every call from each image, on any"
+            " thread, came through its own instance's callbacks\n");
+#endif
+}
+
 int main(int argc, char *argv[])
 {
    char cfg_path[512];
@@ -10483,7 +11806,12 @@ int main(int argc, char *argv[])
    static const char *const load_poll_name[3] = { "early", "normal", "late" };
    const char *load_poll_env = getenv("HARNESS_LOAD_POLL");
    unsigned    load_poll     = POLL_TYPE_LATE;
+   /* HARNESS_INSTANCE: the core-instance lane alone */
+   bool        instance_mode = getenv("HARNESS_INSTANCE") != NULL;
    (void)argc;
+
+   if (instance_mode)
+      instance_mode_start();
 
    setvbuf(stdout, NULL, _IOLBF, 0);
 
@@ -10537,7 +11865,8 @@ int main(int argc, char *argv[])
       fprintf(cfg, "menu_pause_libretro = \"true\"\n");
       fprintf(cfg, "config_save_on_exit = \"false\"\n");
       fprintf(cfg, "threaded_data_runloop_enable = \"%s\"\n",
-            getenv("HARNESS_THREADED_TASKS") ? "true" : "false");
+            (getenv("HARNESS_THREADED_TASKS") || instance_mode)
+            ? "true" : "false");
       fprintf(cfg, "input_poll_type_behavior = \"%u\"\n", load_poll);
       fclose(cfg);
    }
@@ -10641,7 +11970,9 @@ int main(int argc, char *argv[])
    /* Loaded with another poll mode than the default, only the lane
     * that depends on it runs: the rest was measured in the default
     * run. */
-   if (load_poll_env)
+   if (instance_mode)
+      lane_core_instances();
+   else if (load_poll_env)
       lane_input_poll_sites(load_poll_name[load_poll]);
    else
    {
@@ -10707,6 +12038,11 @@ int main(int argc, char *argv[])
       lane_bind_mouse_device_index();
       lane_aim_stick();
       lane_touchpad();
+      lane_runahead_second_instance();
+      lane_runahead_err_second_instance();
+      lane_runahead_menu_second_instance();
+      lane_runahead_menu_pending_copy();
+      lane_runahead_menu_no_core();
       lane_core_view();
       lane_key_events();
       lane_osk_chinese();
@@ -10717,11 +12053,15 @@ int main(int argc, char *argv[])
       lane_av_info_frame_limit();
    }
 
-   lane_sensor_snapshot_idle();
-   lane_hw_context_restart();
+   /* the instance lane has unloaded the core */
+   if (!instance_mode)
+   {
+      lane_sensor_snapshot_idle();
+      lane_hw_context_restart();
 
-   /* last: it closes the content the other lanes run on */
-   lane_remap_close();
+      /* last: it closes the content the other lanes run on */
+      lane_remap_close();
+   }
 
    if (failures)
    {

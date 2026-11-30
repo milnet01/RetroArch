@@ -4611,7 +4611,9 @@ static void materialui_browser_update(materialui_handle_t *mui,
       const struct item_file *item = &list->list[menu_st->selection_ptr];
       enum image_type_enum type = image_texture_get_type(item->path);
       if (item->type == FILE_TYPE_IMAGE || item->type == FILE_TYPE_IMAGEVIEWER
-            || type == IMAGE_TYPE_MP4 || type == IMAGE_TYPE_WEBM)
+            || type == IMAGE_TYPE_MP4 || type == IMAGE_TYPE_WEBM
+            || ((open_history || (mui->flags & MUI_FLAG_SHOW_FULLSCREEN_THUMBNAILS))
+               && menu_media_music_supported(item->path)))
       {
          directory = stack->list[stack->size - 1].path;
          name = item->path;
@@ -4645,8 +4647,13 @@ static void materialui_browser_update(materialui_handle_t *mui,
       strlcpy(mui->browser_directory, directory, sizeof(mui->browser_directory));
       strlcpy(mui->browser_name, name, sizeof(mui->browser_name));
       fill_pathname_join_special(mui->browser_path, directory, name, sizeof(mui->browser_path));
-      gfx_thumbnail_request_file(mui->browser_path, &mui->browser_thumbnail,
-            config_get_ptr()->uints.gfx_thumbnail_upscale_threshold);
+#ifdef HAVE_AUDIOMIXER
+      if (menu_media_music_supported(mui->browser_path))
+         gfx_thumbnail_request_music_file(mui->browser_path, &mui->browser_thumbnail);
+      else
+#endif
+         gfx_thumbnail_request_file(mui->browser_path, &mui->browser_thumbnail,
+               config_get_ptr()->uints.gfx_thumbnail_upscale_threshold);
    }
    if (mui->flags & MUI_FLAG_SHOW_FULLSCREEN_THUMBNAILS)
    {
@@ -5059,7 +5066,10 @@ static void materialui_render(void *data,
                   list->list[entry_idx].type, &mui->playlist, &playlist_entry, list, &entry_idx, &list_size);
 
             if (list_idx > -1)
+            {
                playlist_idx = list_idx;
+               menu_explore_push_thumbnail_match(mui->playlist);
+            }
          }
 
          if (!materialui_render_process_entry(
@@ -8074,6 +8084,12 @@ static void materialui_hide_fullscreen_thumbnails(
 {
    uintptr_t alpha_tag = (uintptr_t)&mui->fullscreen_thumbnail_alpha;
 
+#ifdef HAVE_AUDIOMIXER
+   if ((mui->flags & MUI_FLAG_SHOW_FULLSCREEN_THUMBNAILS) && mui->browser_thumbnail.music_player
+         && !menu_media_controls_settings_active(&mui->media))
+      gfx_thumbnail_reset(&mui->browser_thumbnail);
+#endif
+
    /* Kill any existing fade in/out animations */
    gfx_animation_kill_by_tag(&alpha_tag);
 
@@ -8992,7 +9008,7 @@ static void materialui_frame(void *data, video_frame_info_t *video_info)
       char msg[MENU_LABEL_MAX_LENGTH];
       const char *text;
       const char *str                = menu_input_dialog_get_buffer();
-      const char *label              = menu_st->input_dialog_kb_label;
+      const char *label              = input_driver_text_entry_label();
 
       /* Darken screen */
       gfx_display_set_alpha(
@@ -11052,6 +11068,8 @@ static int materialui_environ(enum menu_environ_cb type, void *data,
 
    switch (type)
    {
+      case MENU_ENVIRON_QUERY_FULLSCREEN_THUMBNAILS:
+         return (mui->flags & MUI_FLAG_SHOW_FULLSCREEN_THUMBNAILS) ? 0 : -1;
       case MENU_ENVIRON_ENABLE_MOUSE_CURSOR:
          mui->flags     |=  MUI_FLAG_SHOW_MOUSE;
          break;
@@ -11146,28 +11164,25 @@ static bool materialui_preswitch_tabs(materialui_handle_t *mui,
    if (stack_size < 1)
       return false;
 
-   /* Delete existing label */
-   file_list_free_label(menu_stack, stack_size - 1);
-
    /* Assign new label/type */
    switch (target_tab->type)
    {
       case MUI_NAV_BAR_MENU_TAB_PLAYLISTS:
-         menu_stack->list[stack_size - 1].label =
-            strdup(MENU_ENUM_LABEL_PLAYLISTS_TAB_STR);
+         file_list_set_label_at_offset(menu_stack, stack_size - 1,
+            MENU_ENUM_LABEL_PLAYLISTS_TAB_STR);
          menu_stack->list[stack_size - 1].type =
             MENU_PLAYLISTS_TAB;
          break;
       case MUI_NAV_BAR_MENU_TAB_SETTINGS:
-         menu_stack->list[stack_size - 1].label =
-            strdup(MENU_ENUM_LABEL_SETTINGS_TAB_STR);
+         file_list_set_label_at_offset(menu_stack, stack_size - 1,
+            MENU_ENUM_LABEL_SETTINGS_TAB_STR);
          menu_stack->list[stack_size - 1].type =
             MENU_SETTINGS;
          break;
       case MUI_NAV_BAR_MENU_TAB_MAIN:
       default:
-         menu_stack->list[stack_size - 1].label =
-            strdup(MENU_ENUM_LABEL_MAIN_MENU_STR);
+         file_list_set_label_at_offset(menu_stack, stack_size - 1,
+            MENU_ENUM_LABEL_MAIN_MENU_STR);
          menu_stack->list[stack_size - 1].type =
             MENU_SETTINGS;
          break;
@@ -12782,7 +12797,6 @@ static void materialui_list_insert(void *userdata,
                node->icon_type          = MUI_ICON_TYPE_INTERNAL;
             }
             else if (string_is_equal(label, MENU_ENUM_LABEL_CORE_INPUT_REMAPPING_OPTIONS_STR)
-                  || string_is_equal(label, MENU_ENUM_LABEL_INPUT_PORT_CONTROLLERS_STR)
                   || string_is_equal(label, MENU_ENUM_LABEL_INPUT_RETROPAD_BINDS_STR)
                   || string_is_equal(label, MENU_ENUM_LABEL_INPUT_CONTROLLERS_STR)
                   || string_is_equal(label, MENU_ENUM_LABEL_INPUT_PLAYS_AS_STR))
@@ -13042,6 +13056,7 @@ static void materialui_list_insert(void *userdata,
                      || string_is_equal(label, MENU_ENUM_LABEL_VIDEO_SHADER_PRESET_PREPEND_STR)
                      || string_is_equal(label, MENU_ENUM_LABEL_VIDEO_SHADER_PRESET_APPEND_STR)
                      || string_is_equal(label, MENU_ENUM_LABEL_DISK_IMAGE_APPEND_STR)
+                     || string_is_equal(label, MENU_ENUM_LABEL_INPUT_PLAYS_AS_ADD_STR)
                   )
             {
                node->icon_texture_index = MUI_TEXTURE_ADD;
@@ -13069,6 +13084,7 @@ static void materialui_list_insert(void *userdata,
                   || string_is_equal(label, MENU_ENUM_LABEL_DRIVER_SETTINGS_STR)
                   || string_is_equal(label, MENU_ENUM_LABEL_VIDEO_SETTINGS_STR)
                   || string_is_equal(label, MENU_ENUM_LABEL_VIDEO_OUTPUT_SETTINGS_STR)
+                  || string_is_equal(label, MENU_ENUM_LABEL_VIDEO_THREADING_SETTINGS_STR)
                   || string_is_equal(label, MENU_ENUM_LABEL_VIDEO_SYNCHRONIZATION_SETTINGS_STR)
                   || string_is_equal(label, MENU_ENUM_LABEL_VIDEO_FULLSCREEN_MODE_SETTINGS_STR)
                   || string_is_equal(label, MENU_ENUM_LABEL_VIDEO_WINDOWED_MODE_SETTINGS_STR)
@@ -13080,6 +13096,7 @@ static void materialui_list_insert(void *userdata,
                   || string_is_equal(label, MENU_ENUM_LABEL_VIDEO_DLSS_NR_SETTINGS_STR)
                   || string_is_equal(label, MENU_ENUM_LABEL_AUDIO_SETTINGS_STR)
                   || string_is_equal(label, MENU_ENUM_LABEL_AUDIO_OUTPUT_SETTINGS_STR)
+                  || string_is_equal(label, MENU_ENUM_LABEL_AUDIO_THREADING_SETTINGS_STR)
 #ifdef HAVE_MICROPHONE
                   || string_is_equal(label, MENU_ENUM_LABEL_MICROPHONE_SETTINGS_STR)
 #endif

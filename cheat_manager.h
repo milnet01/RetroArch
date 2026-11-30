@@ -164,8 +164,6 @@ struct cheat_manager
    uint8_t *matches;
    uint8_t **memory_buf_list;
    unsigned *memory_size_list;
-   unsigned int loading_cheat_size;
-   unsigned int loading_cheat_offset;
    unsigned ptr;
    unsigned size;
    unsigned buf_size;
@@ -246,9 +244,21 @@ bool cheat_manager_working_code_ensure(void);
 
 bool cheat_manager_copy_working_to_idx(unsigned idx);
 
-void cheat_manager_load_game_specific_cheats(const char *path_cheat_database);
+bool cheat_manager_user_dir_active(const char *path_cheat_database,
+      const char *path_cheat_user);
 
-void cheat_manager_save_game_specific_cheats(const char *path_cheat_database);
+/* The folder a Load Cheat File browser opens, created if missing */
+const char *cheat_manager_browse_dir(const char *path_cheat_database,
+      const char *path_cheat_user, bool user);
+
+void cheat_manager_load_game_specific_cheats(const char *path_cheat_database,
+      const char *path_cheat_user);
+
+void cheat_manager_save_game_specific_cheats(const char *path_cheat_database,
+      const char *path_cheat_user);
+
+bool cheat_manager_save_as(const char *name,
+      const char *path_cheat_database, const char *path_cheat_user);
 
 /* Writes to @s the path of the downloaded cheat file named after the
  * running content, in the folder of one of the core's systems, and

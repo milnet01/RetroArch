@@ -124,6 +124,7 @@
 
 struct audio_mixer_sound
 {
+   audio_mixer_observer_t observer;
    enum audio_mixer_type type;
    unsigned tag;
 
@@ -1568,6 +1569,16 @@ void audio_mixer_sound_set_tag(audio_mixer_sound_t *sound, unsigned tag)
       sound->tag = tag;
 }
 
+void audio_mixer_sound_set_observer(audio_mixer_sound_t *sound,
+      const audio_mixer_observer_t *observer)
+{
+   if (!sound) return;
+   if (observer && observer->retain) observer->retain(observer->user);
+   if (sound->observer.release) sound->observer.release(sound->observer.user);
+   if (observer) sound->observer = *observer;
+   else memset(&sound->observer, 0, sizeof(sound->observer));
+}
+
 unsigned audio_mixer_sound_tag(const audio_mixer_sound_t *sound)
 {
    return sound ? sound->tag : 0;
@@ -1666,9 +1677,15 @@ static void audio_mixer_voice_avail_owned(audio_mixer_voice_t *voice,
 {
 #if defined(AUDIO_MIXER_HAS_STREAM) \
  && ((defined(HAVE_RWEBM) && (defined(HAVE_ROPUS) || defined(HAVE_RVORBIS))) \
- || defined(HAVE_RAAC) || defined(HAVE_RFLAC) || (defined(HAVE_RAC3) || defined(HAVE_RWMA)))
+ || defined(HAVE_RAAC) || defined(HAVE_RFLAC) || defined(HAVE_RWAV) || (defined(HAVE_RAC3) || defined(HAVE_RWMA)))
    switch (retro_atomic_load_relaxed_int(&voice->type))
    {
+#ifdef HAVE_RWAV
+      case AUDIO_MIXER_TYPE_WAV_STREAM:
+         audio_transfer_set_avail(voice->types.stream.stream, AUDIO_TYPE_WAV, avail);
+         break;
+#endif
+
 #ifdef HAVE_RAC3
       case AUDIO_MIXER_TYPE_AC3:
          audio_transfer_set_avail(voice->types.stream.stream,
@@ -2001,6 +2018,7 @@ void audio_mixer_destroy(audio_mixer_sound_t* sound)
          break;
    }
 
+   if (sound->observer.release) sound->observer.release(sound->observer.user);
    free(sound);
 }
 
@@ -2180,7 +2198,7 @@ static bool audio_mixer_play_stream(
 
 #if (defined(HAVE_RWEBM) && (defined(HAVE_ROPUS) || defined(HAVE_RVORBIS) \
       || defined(HAVE_RAAC) || defined(HAVE_RFLAC))) \
-    || (defined(HAVE_RAAC) && defined(HAVE_RMP4)) || defined(HAVE_RWMA)
+    || (defined(HAVE_RAAC) && defined(HAVE_RMP4)) || defined(HAVE_RWMA) || defined(HAVE_RWAV)
       /* Windowed container: bound the header parse to the resident head,
        * so opening does not walk to the end of a file whose middle is
        * reserved rather than populated.  MP4/AAC takes this too now that
@@ -2233,7 +2251,11 @@ static bool audio_mixer_play_stream(
    }
    {
       unsigned ch = 0;
-      audio_transfer_info(xfer, type, &ch, &rate, NULL);
+      uint64_t frames = 0;
+      audio_transfer_info(xfer, type, &ch, &rate,
+            sound->observer.format ? &frames : NULL);
+      if (sound->observer.format)
+         sound->observer.format(sound->observer.user, rate, frames);
       /* Wider than stereo is folded at fill time rather than refused:
        * the decoders reach eight channels (Opus) and sixteen
        * (Vorbis), and a voice mixes stereo.  Past the table's reach
@@ -2333,6 +2355,7 @@ static bool audio_mixer_play_stream_s16(
    unsigned samples     = 0;
    unsigned channels    = 0;
    unsigned rate        = 0;
+   uint64_t frames      = 0;
    void    *sbuf        = NULL;
    retro_resampler_int16_t rs;
    void *xfer = sound->prepared_transfer;
@@ -2360,7 +2383,7 @@ static bool audio_mixer_play_stream_s16(
             (void*)sound->types.stream.data, sound->types.stream.size);
 #if (defined(HAVE_RWEBM) && (defined(HAVE_ROPUS) || defined(HAVE_RVORBIS) \
       || defined(HAVE_RAAC) || defined(HAVE_RFLAC))) \
-    || (defined(HAVE_RAAC) && defined(HAVE_RMP4)) || defined(HAVE_RWMA)
+    || (defined(HAVE_RAAC) && defined(HAVE_RMP4)) || defined(HAVE_RWMA) || defined(HAVE_RWAV)
       /* Windowed container: bound the header parse to the head (see the
        * f32 path). */
       if (sound->avail)
@@ -2405,7 +2428,10 @@ static bool audio_mixer_play_stream_s16(
          return false;
       }
    }
-   audio_transfer_info(xfer, type, &channels, &rate, NULL);
+   audio_transfer_info(xfer, type, &channels, &rate,
+         sound->observer.format ? &frames : NULL);
+   if (sound->observer.format)
+      sound->observer.format(sound->observer.user, rate, frames);
 
    /* Mono is expanded and anything above stereo folded at fill time,
     * as on the float path; past the downmix table's reach there is no
@@ -2836,6 +2862,10 @@ static void audio_mixer_mix_wav(float* buffer, size_t num_frames,
       voice->types.wav.position;
 
 again:
+   if (voice->sound->observer.samples && buf_free && pcm_available)
+      voice->sound->observer.samples(voice->sound->observer.user, pcm,
+            (pcm_available < buf_free ? pcm_available : buf_free) / 2, true);
+
    if (pcm_available < buf_free)
    {
       voice->mixed_frames += pcm_available / 2;
@@ -2914,6 +2944,10 @@ static void audio_mixer_mix_wav_s16(int16_t* buffer, size_t num_frames,
    const int16_t* in;
 
 again:
+   if (voice->sound->observer.samples && buf_free && pcm_available)
+      voice->sound->observer.samples(voice->sound->observer.user, pcm,
+            (pcm_available < buf_free ? pcm_available : buf_free) / 2, false);
+
    if (pcm_available < buf_free)
    {
       voice->mixed_frames += pcm_available / 2;
@@ -3091,6 +3125,10 @@ again:
          ? voice->types.stream.buffer : temp_buffer)
       + voice->types.stream.position;
 
+   if (voice->sound->observer.samples && buf_free && voice->types.stream.samples)
+      voice->sound->observer.samples(voice->sound->observer.user, pcm,
+            (voice->types.stream.samples < buf_free ? voice->types.stream.samples : buf_free) / 2, true);
+
    if (voice->types.stream.samples < buf_free)
    {
       voice->mixed_frames += voice->types.stream.samples / 2;
@@ -3226,6 +3264,10 @@ again:
    pcm = (voice->types.stream.resampler_int16.data
          ? voice->types.stream.buffer_s16 : temp_buffer)
       + voice->types.stream.position;
+
+   if (voice->sound->observer.samples && buf_free && voice->types.stream.samples)
+      voice->sound->observer.samples(voice->sound->observer.user, pcm,
+            (voice->types.stream.samples < buf_free ? voice->types.stream.samples : buf_free) / 2, false);
 
    if (voice->types.stream.samples < buf_free)
    {

@@ -166,7 +166,8 @@ struct rmp4_video_stream
    int          is_fp16;    /* last decoded frame written so          */
    int          emit_argb;  /* emit ARGB words instead of the default
                                R,G,B,A memory order (8-bit paths)     */
-   int          want_planar; /* frames into 'out' as packed I420     */
+   struct texture_planar borrowed_planar; /* decoder-owned, until next step */
+   int          want_planar; /* 0: RGB, 1: I420, 2: borrow, 3: tight borrow */
    unsigned     planar_yuv; /* IMAGE_YUV_FLAG_* of the last such frame */
    int          want_hw;    /* H.264/HEVC/VP9/AV1 on the hardware backend */
    /* The hardware frame of the picture the last step produced
@@ -2004,7 +2005,7 @@ static int rmp4_video_stream_advance(rmp4_video_stream_t *s,
 
    if (!s)
       return -1;
-   bounded = s->h265_ahead && s->h265 && rh265_video_is_hw(s->h265);
+   bounded = s->h265 && rh265_video_is_hw(s->h265);
    s->completed = 0;
    s->waiting = 0;
 #ifdef HAVE_RAV1
@@ -2202,8 +2203,57 @@ int rmp4_video_stream_set_planar(rmp4_video_stream_t *s, int planar)
 {
    if (!s || (planar && !rmp4_video_stream_can_planar(s)))
       return 0;
-   s->want_planar = planar ? 1 : 0;
+   s->want_planar = planar;
+   s->borrowed_planar.planes[0] = NULL;
    return 1;
+}
+
+bool rmp4_video_stream_retain_planar(const rmp4_video_stream_t *s,
+      void **owner, void (**release)(void*))
+{
+   void *held;
+   if (!s || !owner || !release || !s->borrowed_planar.planes[0])
+      return false;
+   if (s->rndr_kind == 1)
+   {
+      held = rvp8_video_retain_planes(s->vp8);
+      if (!held) return false;
+      *owner = held;
+      *release = rvp8_video_release_planes;
+      return true;
+   }
+#ifdef HAVE_RVP9
+   if (s->rndr_kind == 2)
+   {
+      held = rvp9_retain_planes(s->vp9, s->borrowed_planar.planes[0]);
+      if (!held) return false;
+      *owner = held;
+      *release = rvp9_release_planes;
+      return true;
+   }
+#endif
+   if (s->rndr_kind == 4)
+   {
+      held = rh265_video_retain_planes(s->h265);
+      if (!held) return false;
+      *owner = held;
+      *release = rh265_video_release_planes;
+      return true;
+   }
+   if (s->rndr_kind != 3) return false;
+   held = rh264_video_retain_planes(s->h264);
+   if (!held) return false;
+   *owner = held;
+   *release = rh264_video_release_planes;
+   return true;
+}
+
+const struct texture_planar *rmp4_video_stream_borrowed_planar(
+      const rmp4_video_stream_t *s)
+{
+   return s && (s->want_planar == 2 || s->want_planar == 3)
+      && s->borrowed_planar.planes[0]
+      ? &s->borrowed_planar : NULL;
 }
 
 unsigned rmp4_video_stream_planar_yuv(const rmp4_video_stream_t *s)
@@ -2536,8 +2586,24 @@ static const uint32_t *rmp4_video_render_planar(rmp4_video_stream_t *s)
    unsigned strides[3], w, h, yuv;
    if (!rmp4_video_shown_planes(s, planes, strides, &w, &h, &yuv))
       return NULL;
-   image_yuv_420_pack((uint8_t*)s->out, s->width, s->height,
-         planes[0], strides[0], planes[1], planes[2], strides[1], w, h);
+   s->borrowed_planar.planes[0] = NULL;
+   if ((s->want_planar == 2 || s->want_planar == 3)
+         && w == s->width && h == s->height
+         && (s->want_planar == 2 || (strides[0] == w
+               && strides[1] == (w + 1) / 2)))
+   {
+      unsigned i;
+      for (i = 0; i < 3; i++)
+      {
+         s->borrowed_planar.planes[i] = planes[i];
+         s->borrowed_planar.strides[i] = strides[i];
+      }
+      s->borrowed_planar.chroma_step = 1;
+      s->borrowed_planar.yuv = yuv;
+   }
+   else
+      image_yuv_420_pack((uint8_t*)s->out, s->width, s->height,
+            planes[0], strides[0], planes[1], planes[2], strides[1], w, h);
    s->planar_yuv = yuv;
    return s->out;
 }
@@ -3449,7 +3515,6 @@ int rmp4_video_process_image(rmp4_video_t *mp4, void **buf,
    rmp4_video_stream_t *s;
    const uint32_t *frame;
    uint32_t *out;
-   size_t n;
    int r;
    int duration_ms = 0;
 
@@ -3550,17 +3615,13 @@ int rmp4_video_process_image(rmp4_video_t *mp4, void **buf,
    }
    else
    {
-      n = (size_t)s->width * s->height;
-      if (!(out = (uint32_t*)malloc(n * sizeof(uint32_t))))
+      /* Hand the renderer's canvas to the image owner. Playback either
+       * renders into a caller's slot or allocates a new canvas; it must
+       * never overwrite or free the still after this transfer. */
+      if (!frame || frame != s->frame)
          goto fail;
-
-      /* The canvas is already in the caller's channel order: 10-bit
-       * output is packed XRGB2101010, and the 8-bit blit emitted ARGB
-       * or ABGR words per supports_rgba (set at the scan/decode
-       * transition above), so the copy is verbatim in every case - the
-       * per-pixel R/B swizzle this replaced was a full extra pass over
-       * the frame. */
-      memcpy(out, frame, n * sizeof(uint32_t));
+      out = s->frame;
+      s->frame = NULL;
    }
 
    if (width)

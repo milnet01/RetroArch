@@ -1247,11 +1247,23 @@ static void xmb_draw_icon(
 
    if (shadows_enable)
    {
-      gfx_display_set_alpha(shadow_color, color[3] * GFX_SHADOW_ALPHA * 0.18f);
 
-      coords.color      = shadow_color;
-      draw.pos          = VIDEO_POS_PACK(VIDEO_PX(x),
-            VIDEO_PX(height - y + shadow_offset));
+      if (plastic)
+      {
+         gfx_display_set_alpha(shadow_color, color[3] * GFX_SHADOW_ALPHA * 0.18f);
+
+         coords.color      = shadow_color;
+         draw.pos          = VIDEO_POS_PACK(VIDEO_PX(x),
+               VIDEO_PX(height - y + shadow_offset));
+      }
+      else
+      {
+         gfx_display_set_alpha(shadow_color, color[3] * GFX_SHADOW_ALPHA);
+
+         coords.color      = shadow_color;
+         draw.pos          = VIDEO_POS_PACK(VIDEO_PX(x + shadow_offset),
+               VIDEO_PX(height - y - shadow_offset));
+      }
 
 #if defined(VITA) || defined(WIIU) || defined(__PS3__)
       if (scale_factor < 1)
@@ -3856,6 +3868,11 @@ static void xmb_context_destroy_horizontal_list(xmb_handle_t *xmb)
    }
 }
 
+#if defined(_MSC_VER) && _MSC_VER == 1400
+/* VC8's P2 optimizer crashes here in /O2 Griffin builds. Keep this
+ * cold playlist setup out of that optimizer, as for dialog setup. */
+#pragma optimize("", off)
+#endif
 static void xmb_init_horizontal_list(xmb_handle_t *xmb)
 {
    menu_displaylist_info_t info;
@@ -3945,6 +3962,10 @@ static void xmb_init_horizontal_list(xmb_handle_t *xmb)
 
    menu_displaylist_info_free(&info);
 }
+
+#if defined(_MSC_VER) && _MSC_VER == 1400
+#pragma optimize("", on)
+#endif
 
 static void xmb_toggle_horizontal_list(xmb_handle_t *xmb)
 {
@@ -4172,6 +4193,8 @@ static int xmb_environ(enum menu_environ_cb type, void *data, void *userdata)
 
    switch (type)
    {
+      case MENU_ENVIRON_QUERY_FULLSCREEN_THUMBNAILS:
+         return (xmb->show_fullscreen_thumbnails) ? 0 : -1;
       case MENU_ENVIRON_ENABLE_MOUSE_CURSOR:
          xmb->show_mouse = true;
          break;
@@ -4633,6 +4656,7 @@ static uintptr_t xmb_icon_get_id(xmb_handle_t *xmb,
       case MENU_ENUM_LABEL_DISK_TRAY_INSERT:
          return GFX_SURFACE_HANDLE(xmb->textures.list[XMB_TEXTURE_RELOAD]);
       case MENU_ENUM_LABEL_DISK_IMAGE_APPEND:
+      case MENU_ENUM_LABEL_INPUT_PLAYS_AS_ADD:
          return GFX_SURFACE_HANDLE(xmb->textures.list[XMB_TEXTURE_MENU_ADD]);
       case MENU_ENUM_LABEL_SHADER_OPTIONS:
       case MENU_ENUM_LABEL_QUICK_MENU_SHOW_SHADERS:
@@ -4925,6 +4949,7 @@ static uintptr_t xmb_icon_get_id(xmb_handle_t *xmb,
       case MENU_ENUM_LABEL_RECORDING_SETTINGS:
       case MENU_ENUM_LABEL_SETTINGS_SHOW_RECORDING:
       case MENU_ENUM_LABEL_CAMERA_SETTINGS:
+      case MENU_ENUM_LABEL_SETTINGS_SHOW_CAMERA:
       case MENU_ENUM_LABEL_CAMERA_PREVIEW:
          return GFX_SURFACE_HANDLE(xmb->textures.list[XMB_TEXTURE_RECORD]);
       case MENU_ENUM_LABEL_QUICK_MENU_START_STREAMING:
@@ -6420,6 +6445,14 @@ static void xmb_hide_fullscreen_thumbnails(
       xmb_handle_t *xmb, bool animate)
 {
    uintptr_t alpha_tag                = (uintptr_t)&xmb->fullscreen_thumbnail_alpha;
+
+#ifdef HAVE_AUDIOMIXER
+   if (xmb->show_fullscreen_thumbnails && !menu_media_controls_settings_active(&xmb->media))
+   {
+      if (xmb->thumbnails.left.music_player) gfx_thumbnail_reset(&xmb->thumbnails.left);
+      if (xmb->thumbnails.right.music_player) gfx_thumbnail_reset(&xmb->thumbnails.right);
+   }
+#endif
 
    /* Kill any existing fade in/out animations */
    gfx_animation_kill_by_tag(&alpha_tag);
@@ -8980,6 +9013,8 @@ static void xmb_frame(void *data, video_frame_info_t *video_info)
    float thumbnail_scale_factor        = (float)video_info->menu.xmb_thumbnail_scale_factor / 100.0f;
    bool menu_core_enable               = ((video_info->menu.flags & VIDEO_MENU_FLAG_CORE_ENABLE) ? true : false);
    bool show_title_header              = ((video_info->menu.flags & VIDEO_MENU_FLAG_XMB_SHOW_TITLE_HEADER) ? true : false);
+   bool show_title_icons               = ((video_info->menu.flags & VIDEO_MENU_FLAG_XMB_TITLE_ICONS) ? true : false);
+   bool plastic_enable                 = ((video_info->menu.flags & VIDEO_MENU_FLAG_XMB_PLASTIC_EFFECT_ENABLE) ? true : false);
    bool vertical_thumbnails            = ((video_info->menu.flags & VIDEO_MENU_FLAG_XMB_VERTICAL_THUMBNAILS) ? true : false);
    unsigned vertical_fade_factor       = video_info->menu.xmb_vertical_fade_factor;
    unsigned current_menu_icon          = video_info->menu.xmb_current_menu_icon;
@@ -9824,7 +9859,10 @@ static void xmb_frame(void *data, video_frame_info_t *video_info)
          float icon_size    = (!xmb->assets_missing) ? xmb->icon_size * 0.90f : 0;
          size_t x_pos       = (float)(icon_size / 4 * scale_factor);
 
-         if (!xmb->assets_missing)
+         if (!show_title_icons)
+            icon_size = x_pos = 0;
+
+         if (!xmb->assets_missing && show_title_icons)
          {
             float margin_offset = -(icon_size / 2) - (7 * xmb->last_scale_factor);
 
@@ -9835,7 +9873,7 @@ static void xmb_frame(void *data, video_frame_info_t *video_info)
                   dispctx,
                   video_info->dims,
                   shadows_enable,
-                  false,
+                  plastic_enable,
                   icon_size,
                   icon_size,
                   tex_list[
@@ -9875,21 +9913,27 @@ static void xmb_frame(void *data, video_frame_info_t *video_info)
    {
       const char *timedate;
       size_t _len        = 0;
-      unsigned gen       = 0;
       size_t x_pos       = 0;
+      unsigned gen       = 0;
       float scale_factor = xmb->scale_cap;
       float icon_size    = (!xmb->assets_missing) ? xmb->icon_size * 0.90f : 0;
 
+      if (!show_title_icons)
+         icon_size = 0;
+
+      /* Offset for battery if visible */
       if (percent_width)
       {
-         x_pos += percent_width + (float)(icon_size / 2 * scale_factor);
+         x_pos += percent_width;
 
          /* Use font size based padding with missing assets instead of icon size */
          if (!icon_size)
-            x_pos += font_driver_get_message_width(xmb->font, "0", 2, 1.0f);
+            x_pos += font_driver_get_message_width(xmb->font, "00", 2, 1.0f);
+         else
+            x_pos += (float)(icon_size / 2 * scale_factor);
       }
 
-      if (!xmb->assets_missing)
+      if (!xmb->assets_missing && show_title_icons)
       {
          float margin_offset = -(icon_size / 2) - (7 * xmb->last_scale_factor);
 
@@ -9900,7 +9944,7 @@ static void xmb_frame(void *data, video_frame_info_t *video_info)
                dispctx,
                video_info->dims,
                shadows_enable,
-               false,
+               plastic_enable,
                icon_size,
                icon_size,
                tex_list[XMB_TEXTURE_CLOCK],
@@ -9931,9 +9975,11 @@ static void xmb_frame(void *data, video_frame_info_t *video_info)
       }
       title_header_max_width = x_pos + xmb->timedate_width;
 
+      if (show_title_icons)
+         x_pos += (float)(icon_size / 4 * scale_factor);
+
       xmb_draw_text(shadows_enable, xmb, video_info, timedate,
-            video_width - xmb->margins_title_left - x_pos
-                  - (!xmb->assets_missing ? xmb->icon_size / 4 * scale_factor : 0),
+            video_width - xmb->margins_title_left - x_pos,
             xmb->margins_title_top, 1, 1, TEXT_ALIGN_RIGHT,
             video_info->dims, xmb->font);
    }
@@ -10092,7 +10138,7 @@ static void xmb_frame(void *data, video_frame_info_t *video_info)
    if (input_dialog_display_kb)
    {
       const char *str             = menu_input_dialog_get_buffer();
-      const char *label           = menu_st->input_dialog_kb_label;
+      const char *label           = input_driver_text_entry_label();
       /* Unchanged since it was last wrapped: drawn from there */
       if (     xmb->box_wrap.len
             && menu_input_dialog_text_is(xmb->box_wrap.text,
@@ -10639,64 +10685,62 @@ static void xmb_list_cache(void *data, enum menu_list_type type,
          if (stack_size < 1)
             break;
 
-         file_list_free_label(menu_stack, stack_size - 1);
-
          switch (xmb_get_system_tab(xmb, (unsigned)xmb->categories_selection_ptr))
          {
             case XMB_SYSTEM_TAB_MAIN:
-               menu_stack->list[stack_size - 1].label = strdup(MENU_ENUM_LABEL_MAIN_MENU_STR);
+               file_list_set_label_at_offset(menu_stack, stack_size - 1, MENU_ENUM_LABEL_MAIN_MENU_STR);
                menu_stack->list[stack_size - 1].type  = MENU_SETTINGS;
                break;
             case XMB_SYSTEM_TAB_SETTINGS:
-               menu_stack->list[stack_size - 1].label = strdup(MENU_ENUM_LABEL_SETTINGS_TAB_STR);
+               file_list_set_label_at_offset(menu_stack, stack_size - 1, MENU_ENUM_LABEL_SETTINGS_TAB_STR);
                menu_stack->list[stack_size - 1].type  = MENU_SETTINGS_TAB;
                break;
 #if defined(HAVE_IMAGEVIEWER) || defined(HAVE_MENU)
             case XMB_SYSTEM_TAB_IMAGES:
-               menu_stack->list[stack_size - 1].label = strdup(MENU_ENUM_LABEL_IMAGES_TAB_STR);
+               file_list_set_label_at_offset(menu_stack, stack_size - 1, MENU_ENUM_LABEL_IMAGES_TAB_STR);
                menu_stack->list[stack_size - 1].type  = MENU_IMAGES_TAB;
                break;
 #endif
             case XMB_SYSTEM_TAB_MUSIC:
-               menu_stack->list[stack_size - 1].label = strdup(MENU_ENUM_LABEL_MUSIC_TAB_STR);
+               file_list_set_label_at_offset(menu_stack, stack_size - 1, MENU_ENUM_LABEL_MUSIC_TAB_STR);
                menu_stack->list[stack_size - 1].type  = MENU_MUSIC_TAB;
                break;
 #if defined(HAVE_FFMPEG) || defined(HAVE_MPV)
             case XMB_SYSTEM_TAB_VIDEO:
-               menu_stack->list[stack_size - 1].label = strdup(MENU_ENUM_LABEL_VIDEO_TAB_STR);
+               file_list_set_label_at_offset(menu_stack, stack_size - 1, MENU_ENUM_LABEL_VIDEO_TAB_STR);
                menu_stack->list[stack_size - 1].type  = MENU_VIDEO_TAB;
                break;
 #endif
             case XMB_SYSTEM_TAB_HISTORY:
-               menu_stack->list[stack_size - 1].label = strdup(MENU_ENUM_LABEL_HISTORY_TAB_STR);
+               file_list_set_label_at_offset(menu_stack, stack_size - 1, MENU_ENUM_LABEL_HISTORY_TAB_STR);
                menu_stack->list[stack_size - 1].type  = MENU_HISTORY_TAB;
                break;
             case XMB_SYSTEM_TAB_FAVORITES:
-               menu_stack->list[stack_size - 1].label = strdup(MENU_ENUM_LABEL_FAVORITES_TAB_STR);
+               file_list_set_label_at_offset(menu_stack, stack_size - 1, MENU_ENUM_LABEL_FAVORITES_TAB_STR);
                menu_stack->list[stack_size - 1].type  = MENU_FAVORITES_TAB;
                break;
 #ifdef HAVE_NETWORKING
             case XMB_SYSTEM_TAB_NETPLAY:
-               menu_stack->list[stack_size - 1].label = strdup(MENU_ENUM_LABEL_NETPLAY_TAB_STR);
+               file_list_set_label_at_offset(menu_stack, stack_size - 1, MENU_ENUM_LABEL_NETPLAY_TAB_STR);
                menu_stack->list[stack_size - 1].type  = MENU_NETPLAY_TAB;
                break;
 #endif
             case XMB_SYSTEM_TAB_ADD:
-               menu_stack->list[stack_size - 1].label = strdup(MENU_ENUM_LABEL_ADD_TAB_STR);
+               file_list_set_label_at_offset(menu_stack, stack_size - 1, MENU_ENUM_LABEL_ADD_TAB_STR);
                menu_stack->list[stack_size - 1].type  = MENU_ADD_TAB;
                break;
 #if defined(HAVE_LIBRETRODB)
             case XMB_SYSTEM_TAB_EXPLORE:
-               menu_stack->list[stack_size - 1].label = strdup(MENU_ENUM_LABEL_EXPLORE_TAB_STR);
+               file_list_set_label_at_offset(menu_stack, stack_size - 1, MENU_ENUM_LABEL_EXPLORE_TAB_STR);
                menu_stack->list[stack_size - 1].type  = MENU_EXPLORE_TAB;
                break;
 #endif
             case XMB_SYSTEM_TAB_CONTENTLESS_CORES:
-               menu_stack->list[stack_size - 1].label = strdup(MENU_ENUM_LABEL_CONTENTLESS_CORES_TAB_STR);
+               file_list_set_label_at_offset(menu_stack, stack_size - 1, MENU_ENUM_LABEL_CONTENTLESS_CORES_TAB_STR);
                menu_stack->list[stack_size - 1].type  = MENU_CONTENTLESS_CORES_TAB;
                break;
             default:
-               menu_stack->list[stack_size - 1].label = strdup(MENU_ENUM_LABEL_HORIZONTAL_MENU_STR);
+               file_list_set_label_at_offset(menu_stack, stack_size - 1, MENU_ENUM_LABEL_HORIZONTAL_MENU_STR);
                menu_stack->list[stack_size - 1].type  = MENU_SETTING_HORIZONTAL_MENU;
                break;
          }

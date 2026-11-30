@@ -1886,10 +1886,10 @@ void gfx_display_draw_keyboard(
       1.00f, 1.00f, 1.00f, 1.00f,
    };
    static const float osk_dark[16] =  {
-      0.00f, 0.00f, 0.00f, 0.85f,
-      0.00f, 0.00f, 0.00f, 0.85f,
-      0.00f, 0.00f, 0.00f, 0.85f,
-      0.00f, 0.00f, 0.00f, 0.85f,
+      0.00f, 0.00f, 0.00f, 1.00f,
+      0.00f, 0.00f, 0.00f, 1.00f,
+      0.00f, 0.00f, 0.00f, 1.00f,
+      0.00f, 0.00f, 0.00f, 1.00f,
    };
 
    /* A native keyboard panel is already covering the screen; drawing
@@ -2040,7 +2040,9 @@ bool gfx_display_init_first_driver(gfx_display_t *p_disp,
             && (!string_is_equal(video_driver, ident)))
          continue;
       RARCH_LOG("[Display] Found display driver: \"%s\".\n", ident);
-      p_disp->dispctx = dispctx;
+      /* Widget restarts leave the render owner's driver unchanged. */
+      if (p_disp->dispctx != dispctx)
+         p_disp->dispctx = dispctx;
       return true;
    }
    return false;

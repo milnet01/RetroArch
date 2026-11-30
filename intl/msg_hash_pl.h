@@ -300,7 +300,6 @@ static const struct
    char s_8c7495e3[17];
    char s_ad7c73f6[15];
    char s_30acd6fb[15];
-   char s_35dcde4f[28];
    char s_ce7da552[32];
    char s_04b30c51[25];
    char s_e5aeacf9[23];
@@ -1654,6 +1653,7 @@ static const struct
    char s_2324cc29[20];
    char s_0d299e52[9];
    char s_92830f70[16];
+   char s_5502abed[10];
    char s_9ecf53d5[49];
    char s_b67675ad[12];
    char s_3361e11d[46];
@@ -1683,6 +1683,7 @@ static const struct
    char s_39b2f935[17];
    char s_f585917a[31];
    char s_2942bc3c[39];
+   char s_3794f2cd[4];
    char s_0a3c5b6b[38];
    char s_c46fdd49[36];
    char s_a2fd58a6[27];
@@ -1771,6 +1772,7 @@ static const struct
    char s_d725639f[9];
    char s_4707850d[13];
    char s_cbddcf50[14];
+   char s_fc5ea9dc[8];
    char s_9abb40fc[33];
    char s_a9dc9f21[94];
    char s_6c786a36[31];
@@ -2884,7 +2886,6 @@ static const struct
    char s_d11127dc[118];
    char s_7b51019e[60];
    char s_ebf9affa[73];
-   char s_f743a358[107];
    char s_aa6534cc[28];
    char s_51d334ea[33];
    char s_95de8c94[33];
@@ -3812,7 +3813,6 @@ static const struct
    char s_87ca7bc6[183];
    char s_cfa51e8c[397];
    char s_b62c2f7e[318];
-   char s_456fcbc9[326];
    char s_82fab47a[29];
    char s_72e21512[187];
    char s_66f2b57e[48];
@@ -3874,7 +3874,6 @@ static const struct
    char s_3c679f0a[317];
    char s_5b059407[148];
    char s_36033606[191];
-   char s_d62ed5dc[355];
    char s_2e69508b[321];
    char s_7e96b5ce[40];
    char s_c2314d30[198];
@@ -5030,7 +5029,6 @@ static const struct
    "Stan: zatrzymane",
    "Synchronizacja",
    "Synchronizacja",
-   "Wielow\304\205tkowe przetwarzanie",
    "Zwi\304\231ksz priorytet w\304\205tku audio",
    "Poziom g\305\202o\305\233no\305\233ci (dB)",
    "Wy\305\202\304\205czny tryb WASAPI",
@@ -6391,6 +6389,7 @@ static const struct
    "Wszystkie playlisty",
    "Zastosuj",
    "Powi\304\205\305\274 rdze\305\204",
+   "Domy\305\233lny",
    "Prosz\304\231 najpierw wybra\304\207 pojedyncz\304\205 playlist\304\231.",
    "Wy&bierz...",
    "Czy na pewno chcesz usun\304\205\304\207 playlist\304\231 \"%1\"?",
@@ -6420,6 +6419,7 @@ static const struct
    "Plik jest pusty.",
    "\305\232cie\305\274ka do pliku jest pusta.",
    "Nie mo\305\274na otworzy\304\207 pliku do odczytu.",
+   "Typ",
    "Nie mo\305\274na otworzy\304\207 pliku do zapisu.",
    "(u\305\274ywany do wyszukiwania miniatur)",
    "Zbieranie listy plik\303\263w...",
@@ -6516,6 +6516,7 @@ static const struct
    "Ok\305\202adka",
    "Zrzut ekranu",
    "Ekran tytu\305\202u",
+   "Rdzenie",
    "Aktualizacja nie powiod\305\202a si\304\231.",
    "RetroArch zaktualizowano pomy\305\233lnie. Uruchom ponownie aplikacj\304\231, aby zmiany odnios"
    "\305\202y efekt.",
@@ -7808,8 +7809,6 @@ static const struct
    "Wy\305\233wietl informacje o w\305\202o\305\274onych dyskach multimedialnych.",
    "Wybierz now\304\205 p\305\202yt\304\231 z systemu plik\303\263w i do\305\202\304\205cz j\304\205"
    " do listy indeksu.",
-   "Wybierz bie\305\274\304\205c\304\205 p\305\202yt\304\231 z listy dost\304\231pnych obraz\303\263"
-   "w. Wirtualna tacka p\305\202yt mo\305\274e pozosta\304\207 zamkni\304\231ta.",
    "Zarz\304\205dzanie obrazem dysku.",
    "Otw\303\263rz wirtualn\304\205 tack\304\231 p\305\202yt.",
    "Zamknij wirtualn\304\205 tack\304\231 p\305\202yt.",
@@ -9377,11 +9376,6 @@ static const struct
    "ranu na maksymaln\304\205. Alternatywnie, ustaw to na maksymaln\304\205 ilo\305\233\304\207 nit"
    "\303\263w twojego ekranu i zmniejszaj jasno\305\233\304\207 twojego ekranu a\305\274 zacznie wyg"
    "l\304\205da\304\207 poprawnie.",
-   "W\305\202\304\205cz skanlinie HDR. Skanlinie s\304\205 g\305\202\303\263wnym powodem do u\305"
-   "\274ywania HDR w RetroArch jako dok\305\202adnej implementacji skanlinii wy\305\202\304\205cza w"
-   "i\304\231kszo\305\233\304\207 ekranu, a HDR odzyskuje troch\304\231 z tej utraconej jasno\305"
-   "\233ci. Je\305\233li potrzebujesz wi\304\231kszej kontroli nad swoimi skanlinami, zobacz niestan"
-   "dardowe shadery, kt\303\263re zapewnia RetroArch.",
    "Zmie\305\204 ustawienia HDR wideo.",
    "Wybierz uk\305\202ad podpikseli twojego wy\305\233wietlacza, to ma tylko wp\305\202yw na skanlin"
    "ie Je\305\233li nie masz poj\304\231cia, jaki jest uk\305\202ad podpikseli dla twojego wy\305"
@@ -9505,11 +9499,6 @@ static const struct
    "Dodaje lekkie rozmycie do obrazu, aby zmi\304\231kczy\304\207 twarde kraw\304\231dzie pikseli. T"
    "a opcja ma bardzo niewielki wp\305\202yw na wydajno\305\233\304\207. Powinna by\304\207 wy\305"
    "\202\304\205czona w przypadku korzystania z shader\303\263w.",
-   "G\305\202\304\231bia bitowa ko\305\204cowej powierzchni wyj\305\233ciowej, gdy wy\305\202\304"
-   "\205czony jest HDR. 10-bitowa usuwa banding wprowadzany przez shadery kt\303\263re mocno przycie"
-   "mniaj\304\205 obraz, takie jak profile wi\304\205zek CRT i maski grilli. U\305\274ywa zast\304"
-   "\231pczo 8-bitowej je\305\274eli wy\305\233wietlacz lub kompozytor jej nie oferuj\304\205. Ignor"
-   "owane gdy w\305\202\304\205czony jest HDR, kt\303\263ry wybiera sw\303\263j format.",
    "U\305\274yj niestandardowego interwa\305\202u wymiany dla VSync. Efektywnie zmniejsza cz\304\231"
    "stotliwo\305\233\304\207 od\305\233wie\305\274ania monitora o okre\305\233lony czynnik. 'Auto' u"
    "stawia wsp\303\263\305\202czynnik oparty na raportowanej szybko\305\233ci ramki, zapewniaj\304"
@@ -10224,7 +10213,7 @@ static const struct
  * compiler that pads this struct fails here instead of
  * misindexing at runtime. */
 typedef char msg_hash_pl_blob_check[
-      (sizeof(msg_hash_pl_blob) == (199235u
+      (sizeof(msg_hash_pl_blob) == (198441u
 #ifdef ANDROID
        + 385u
 #endif
@@ -11021,7 +11010,6 @@ static const msg_hash_id_t msg_hash_pl_ids[] =
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_AUDIO_STREAM_STATE_STOPPED,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_AUDIO_SYNC,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_AUDIO_SYNCHRONIZATION_SETTINGS,
-   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_AUDIO_THREADED_PIPELINE,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_AUDIO_THREAD_PRIORITY,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_AUDIO_VOLUME,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_AUDIO_WASAPI_EXCLUSIVE_MODE,
@@ -12375,6 +12363,7 @@ static const msg_hash_id_t msg_hash_pl_ids[] =
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_ALL_PLAYLISTS,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_APPLY,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_ASSOCIATE_CORE,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_BIND_DEFAULT,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_CANNOT_ADD_TO_ALL_PLAYLISTS,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_CHOOSE,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_CONFIRM_DELETE_PLAYLIST,
@@ -12404,6 +12393,7 @@ static const msg_hash_id_t msg_hash_pl_ids[] =
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_FILE_IS_EMPTY,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_FILE_PATH_IS_BLANK,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_FILE_READ_OPEN_FAILED,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_FILE_TYPE,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_FILE_WRITE_OPEN_FAILED,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_FOR_THUMBNAILS,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_GATHERING_LIST_OF_FILES,
@@ -12491,6 +12481,7 @@ static const msg_hash_id_t msg_hash_pl_ids[] =
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_THUMBNAIL_BOXART,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_THUMBNAIL_SCREENSHOT,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_THUMBNAIL_TITLE_SCREEN,
+   (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_UPDATER_CORES,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_UPDATE_RETROARCH_FAILED,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_UPDATE_RETROARCH_FINISHED,
    (msg_hash_id_t)MENU_ENUM_LABEL_VALUE_QT_UPDATE_RETROARCH_NIGHTLY,
@@ -13601,7 +13592,6 @@ static const msg_hash_id_t msg_hash_pl_ids[] =
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_DISCORD_ALLOW,
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_DISC_INFORMATION,
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_DISK_IMAGE_APPEND,
-   (msg_hash_id_t)MENU_ENUM_SUBLABEL_DISK_INDEX,
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_DISK_OPTIONS,
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_DISK_TRAY_EJECT,
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_DISK_TRAY_INSERT,
@@ -14529,7 +14519,6 @@ static const msg_hash_id_t msg_hash_pl_ids[] =
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_VIDEO_HDR_EXPAND_GAMUT,
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_VIDEO_HDR_MAX_NITS,
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_VIDEO_HDR_PAPER_WHITE_NITS,
-   (msg_hash_id_t)MENU_ENUM_SUBLABEL_VIDEO_HDR_SCANLINES,
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_VIDEO_HDR_SETTINGS,
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_VIDEO_HDR_SUBPIXEL_LAYOUT,
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_VIDEO_LAYOUT_DIRECTORY,
@@ -14591,7 +14580,6 @@ static const msg_hash_id_t msg_hash_pl_ids[] =
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_VIDEO_SHADER_SUBFRAMES,
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_VIDEO_SHARED_CONTEXT,
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_VIDEO_SMOOTH,
-   (msg_hash_id_t)MENU_ENUM_SUBLABEL_VIDEO_SWAPCHAIN_BIT_DEPTH,
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_VIDEO_SWAP_INTERVAL,
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_VIDEO_SYNCHRONIZATION_SETTINGS,
    (msg_hash_id_t)MENU_ENUM_SUBLABEL_VIDEO_USE_METAL_ARG_BUFFERS,

@@ -363,6 +363,29 @@ static size_t menu_action_setting_disp_set_label_shader_scale_pass(
       return strlcpy(s, msg_hash_to_str(MENU_ENUM_LABEL_VALUE_DONT_CARE), len);
    return snprintf(s, len, "%ux", scale_value);
 }
+
+#ifdef HAVE_SLANG
+static size_t menu_action_setting_disp_set_label_shader_simulated_res_pass(
+      file_list_t* list,
+      unsigned *w, unsigned type, unsigned i,
+      const char *label,
+      char *s, size_t len,
+      const char *path,
+      char *s2, size_t len2)
+{
+   struct video_shader *shader           = menu_shader_get();
+   struct video_shader_pass *shader_pass = shader
+      ? &shader->pass[type - MENU_SETTINGS_SHADER_PASS_SIMULATED_RES_0] : NULL;
+   *s = '\0';
+   *w = 19;
+   if (path && *path)
+      strlcpy(s2, path, len2);
+   if (!shader_pass)
+      return 0;
+   return strlcpy(s, msg_hash_to_str(shader_pass->use_simulated_res
+            ? MENU_ENUM_LABEL_VALUE_ON : MENU_ENUM_LABEL_VALUE_OFF), len);
+}
+#endif
 #endif
 
 
@@ -1312,6 +1335,7 @@ static size_t menu_action_setting_disp_set_label_menu_disk_index(
       const char *path,
       char *s2, size_t len2)
 {
+   int n;
    unsigned images               = 0;
    unsigned current              = 0;
    runloop_state_t *runloop_st   = runloop_state_get_ptr();
@@ -1332,7 +1356,22 @@ static size_t menu_action_setting_disp_set_label_menu_disk_index(
 
    if (current >= images)
       return strlcpy(s, msg_hash_to_str(MENU_ENUM_LABEL_VALUE_NO_DISK), len);
-   return snprintf(s, len, "%u", current + 1);
+
+   /* The core writes the label straight into the row value
+    * after the "n: " prefix, which is cut back to "n" if the
+    * disc has no label */
+   n = snprintf(s, len, "%u: ", current + 1);
+   if (n <= 2 || (size_t)n >= len)
+      return strlen(s);
+   disk_control_get_image_label(&sys_info->disk_control, current,
+         s + n, len - (size_t)n);
+   s[len - 1] = '\0';
+   if (!s[n])
+   {
+      s[n - 2] = '\0';
+      return (size_t)n - 2;
+   }
+   return (size_t)n + strlen(s + n);
 }
 
 static size_t menu_action_setting_disp_set_label_menu_video_resolution(
@@ -2300,6 +2339,12 @@ static int menu_cbs_init_bind_get_string_representation_compare_label(
 #if defined(HAVE_CG) || defined(HAVE_GLSL) || defined(HAVE_SLANG) || defined(HAVE_HLSL)
             BIND_ACTION_GET_VALUE(cbs,
                   menu_action_setting_disp_set_label_shader_scale_pass);
+#endif
+            break;
+         case MENU_ENUM_LABEL_VIDEO_SHADER_SIMULATED_RES_PASS:
+#if defined(HAVE_SLANG)
+            BIND_ACTION_GET_VALUE(cbs,
+                  menu_action_setting_disp_set_label_shader_simulated_res_pass);
 #endif
             break;
          case MENU_ENUM_LABEL_VIDEO_SHADER_NUM_PASSES:

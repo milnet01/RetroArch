@@ -58,6 +58,8 @@
 #include "../../record/drivers/record_metal.h"
 #include "../font_driver.h"
 #include "../video_driver.h"
+#include "../common/media_history.h"
+#include "../common/media_history_ring.h"
 #include "../gfx_instrument.h"
 #ifdef HAVE_THREADS
 #include "../video_thread_wrapper.h"
@@ -474,6 +476,8 @@ typedef NS_ENUM(NSInteger, ViewDrawState)
 
 @end
 
+#include "../common/hdr_viewer_colour.h"
+
 #pragma mark - Driver Classes
 
 /* A view's copy of the preset's chain (makeViewChain) */
@@ -552,6 +556,9 @@ typedef struct metal_view_chain metal_view_chain_t;
 /* The frame made ready to be drawn from, without the preset */
 - (void)prepareFrame;
 - (metal_view_chain_t *)makeViewChain;
+- (metal_view_chain_t *)makeViewChainForMedia:(BOOL)media;
+- (BOOL)hasViewerShader;
+- (unsigned)viewerOutputMode;
 - (void)freeViewChain:(metal_view_chain_t *)c;
 - (void)renderViewChain:(metal_view_chain_t *)c
                    view:(const struct retro_video_view *)v
@@ -1678,6 +1685,12 @@ static void buffer_chain_discard(buffer_chain_t *chain);
     * set, each through __atomic stores: the handler runs on whatever
     * thread Metal finishes on. */
    int      _stagingBusy[METAL_STAGING_SLOTS];
+   gfx_media_history_t _mediaHistory;
+   /* The producer and viewer share these immutable texture versions.
+    * Only the render owner touches the pool; staging lends stay separate. */
+   __unsafe_unretained id<MTLTexture> *_mediaTextures;
+   unsigned _mediaTextureCount;
+   bool _mediaBorrowable;
    unsigned _stagingNext;
    /* Slots lent to a producer (metal_texture_lend), which writes them
     * itself: an update from other memory never uses them. Touched
@@ -2088,8 +2101,8 @@ static void buffer_chain_discard(buffer_chain_t *chain);
     * video paper-white (_hdrUniforms.BrightnessNits).  The composite
     * fragment scales the decoded sRGB overlay by PaperWhiteNits / 80 in
     * scRGB mode, and inverse-tonemaps the overlay to PaperWhiteNits
-    * before PQ encoding in HDR10 mode.  Matches Vulkan's hdr.ubo_menu
-    * uniform having its own brightness value. */
+    * before PQ encoding in HDR10 mode.  Matches Vulkan's menu composite
+    * pass having its own brightness value. */
    _hdrUniforms.PaperWhiteNits = nits;
 #else
    (void)nits;
@@ -2948,7 +2961,7 @@ static void buffer_chain_discard(buffer_chain_t *chain);
        * said about shader-emitted HDR — the overlay is always SDR.
        * BrightnessNits is replaced with PaperWhiteNits so UI brightness
        * is independent of core paper-white.  Mirrors Vulkan's
-       * vk->hdr.ubo_menu / is_menu_composite path. */
+       * is_menu_composite path. */
       HDRUniforms menuUni = *uniforms;
       menuUni.CoreViewport = simd_make_float4(0.0f, 0.0f,
                                               (float)drawable.texture.width,
@@ -4337,15 +4350,19 @@ static float metal_hdr_pq_to_nits(float pq)
 
 @implementation Texture
 
-#if !__has_feature(objc_arc)
 - (void)dealloc
 {
+   unsigned i;
+   for (i = 0; i < _mediaTextureCount; i++)
+      RARCH_STRUCT_ASSIGN(_mediaTextures[i], nil);
+   free(_mediaTextures);
+#if !__has_feature(objc_arc)
    [(id)_texture release];
    [(id)_sampler release];
    [(id)_staging release];
    [super dealloc];
-}
 #endif
+}
 
 @end
 
@@ -6303,6 +6320,29 @@ static void metal_views_init(metal_views_t *vs)
       "   return float4(t.sample(s,"
       " clamp(in.texcoord, u.clamp.xy, u.clamp.zw)).rgb, 1.0);\n"
       "}\n"
+      "fragment float4 views_media(ViewsOut in [[stage_in]],\n"
+      " constant ViewsUBO &u [[buffer(0)]], constant float4 *c [[buffer(1)]],\n"
+      " texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]])\n"
+      "{\n"
+      "   float4 v = t.sample(s, clamp(in.texcoord, u.clamp.xy, u.clamp.zw));\n"
+      "   if (c[3].x > 0.5)\n"
+      "   {\n"
+      "      float3 lin = v.rgb;\n"
+      "      if (c[3].x < 1.5)\n"
+      "      {\n"
+      "         float3 p = pow(max(lin, 0.0), 1.0 / 78.84375);\n"
+      "         float3 n = pow(max(p - 0.8359375, 0.0)\n"
+      "               / max(18.8515625 - 18.6875 * p, 0.000001),\n"
+      "               1.0 / 0.1593017578) * 125.0;\n"
+      "         lin = float3(dot(float3(1.660491,-0.5876411,-0.0728499),n),\n"
+      "               dot(float3(-0.1245505,1.1328999,-0.0083494),n),\n"
+      "               dot(float3(-0.0181508,-0.1005789,1.1187297),n));\n"
+      "      }\n"
+      "      float3 x = float3(dot(c[0].xyz,lin),dot(c[1].xyz,lin),dot(c[2].xyz,lin));\n"
+      "      v.rgb = sign(x) * pow(abs(x), c[1].w);\n"
+      "   }\n"
+      "   return float4(v.rgb, 1.0);\n"
+      "}\n"
       "fragment float4 views_layer(ViewsOut in [[stage_in]],"
       " texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]])\n"
       "{\n"
@@ -6341,7 +6381,7 @@ static void metal_views_init(metal_views_t *vs)
       RARCH_STRUCT_ASSIGN(vs->rect, metal_views_pipeline(vs->device, lib,
                @"views_rect", false));
       RARCH_STRUCT_ASSIGN(vs->media_rect16, metal_views_pipeline_format(vs->device, lib,
-               @"views_rect", false, MTLPixelFormatRGBA16Float));
+               @"views_media", false, MTLPixelFormatRGBA16Float));
       RARCH_STRUCT_ASSIGN(vs->anaglyph, metal_views_pipeline(vs->device, lib,
                @"views_anaglyph", false));
       RARCH_STRUCT_ASSIGN(vs->interlaced, metal_views_pipeline(vs->device,
@@ -7612,6 +7652,7 @@ typedef struct MTLALIGN(16)
 {
    matrix_float4x4 mvp;
    matrix_float4x4 mvp_last_pass;
+   gfx_media_history_ring_t *history_ring;
    bool media;
 
    struct
@@ -7648,13 +7689,27 @@ typedef struct MTLALIGN(16)
       float enable_hdr;
       unsigned expand_gamut;
       pass_semantics_t semantics;
+      pass_semantics_t viewer_semantics;
+      float viewer_colour_rows[12];
       MTLViewport viewport;
       __unsafe_unretained id<MTLRenderPipelineState> _state;
+      __unsafe_unretained id<MTLRenderPipelineState> _viewerState;
    } pass[GFX_MAX_SHADERS];
 
    texture_t luts[GFX_MAX_TEXTURES];
 
 } engine_t;
+
+static const void *metal_history_data(engine_t *e, const void *data)
+{
+   return gfx_media_history_ring_data(e->history_ring, e->frame.texture,
+         sizeof(*e->frame.texture), data);
+}
+
+static texture_t *metal_history_texture(engine_t *e, unsigned index)
+{
+   return (texture_t*)metal_history_data(e, &e->frame.texture[index]);
+}
 
 /* Capture constants before CPU staging is reused by another draw. */
 static bool metal_bind_slang_constants(
@@ -7699,6 +7754,12 @@ struct metal_view_chain
    texture_t src16;
    unsigned rt_frame_dims;
    unsigned rt_vp_dims;
+   /* Borrowed only while renderExternalViewChain encodes this image. */
+   gfx_media_history_t *media_history;
+   __unsafe_unretained Texture *media_owner;
+   bool history_borrowed;
+   uintptr_t media_source;
+   gfx_media_history_ring_t history_ring;
    bool history_made;
 };
 
@@ -8683,11 +8744,12 @@ struct metal_view_chain
    e->pass[i].core_aspect_rot    = core_aspect_rot;
    if (e->media)
    {
+      const texture_t *original = metal_history_texture(e, 0);
       e->pass[i].rotation = 0;
       e->pass[i].frame_direction = 1;
       e->pass[i].total_subframes = e->pass[i].current_subframe = 1;
-      e->pass[i].core_aspect = e->frame.texture[0].size_data.x
-         / e->frame.texture[0].size_data.y;
+      e->pass[i].core_aspect = original->size_data.x
+         / original->size_data.y;
       e->pass[i].core_aspect_rot = e->pass[i].core_aspect;
    }
 
@@ -8711,7 +8773,7 @@ struct metal_view_chain
                memcpy((uint8_t *)data + uniform->offset, &v, sizeof(v));
             }
             else if (uniform->data)
-               memcpy((uint8_t *)data + uniform->offset, uniform->data, uniform->size);
+               memcpy((uint8_t *)data + uniform->offset, metal_history_data(e, uniform->data), uniform->size);
             uniform++;
          }
 
@@ -8725,7 +8787,7 @@ struct metal_view_chain
    while (texture_sem->stage_mask)
    {
       int binding        = texture_sem->binding;
-      id<MTLTexture> tex = (__bridge id<MTLTexture>)*(void **)texture_sem->texture_data;
+      id<MTLTexture> tex = (__bridge id<MTLTexture>)*(void **)metal_history_data(e, texture_sem->texture_data);
       textures[binding]  = tex;
 
       samplers[binding]  = _samplers[texture_sem->filter][texture_sem->wrap][tex.mipmapLevelCount > 1 ? 1 : 0];
@@ -8976,6 +9038,23 @@ struct metal_view_chain
    }
 }
 
+
+- (unsigned)viewerOutputMode
+{
+   enum glslang_format format = SLANG_FORMAT_UNKNOWN;
+   if (!_shader || !_shader->passes) return 0;
+   const pass_semantics_t *last = &_engine.pass[_shader->passes - 1].semantics;
+   if (last->explicit_format) format = last->format;
+   format = glslang_hdr_output_encoding(_shader, format);
+   return format == SLANG_FORMAT_A2B10G10R10_UNORM_PACK32 ? 1
+      : format == SLANG_FORMAT_R16G16B16A16_SFLOAT ? 2 : 0;
+}
+
+- (BOOL)hasViewerShader
+{
+   return _shader && _shader->passes && _engine.pass[0]._viewerState != nil;
+}
+
 /* A view's chain: the main chain's pipelines and lookup textures,
  * referenced, with semantics that read this chain's own values and
  * textures - where the main chain's point into it, these point at the
@@ -8984,15 +9063,24 @@ struct metal_view_chain
  * are the ones edited. NULL when it can't be made. */
 - (metal_view_chain_t *)makeViewChain
 {
+   return [self makeViewChainForMedia:NO];
+}
+
+- (metal_view_chain_t *)makeViewChainForMedia:(BOOL)media
+{
    size_t i;
    int j;
    const char *lo = (const char *)&_engine;
    const char *hi = lo + sizeof(_engine);
    metal_view_chain_t *c;
+   unsigned history = media && _shader && _shader->history_size
+      ? _shader->history_size + 1 : 0;
    if (!_shader || !_shader->passes)
       return NULL;
-   if (!(c = (metal_view_chain_t *)calloc(1, sizeof(*c))))
+   if (!(c = (metal_view_chain_t *)calloc(1, sizeof(*c) + history * 2 * sizeof(unsigned))))
       return NULL;
+   gfx_media_history_ring_init(&c->history_ring, (unsigned*)(c + 1), history);
+   if (history) c->engine.history_ring = &c->history_ring;
 #define METAL_REBASE(ptr) (((const char *)(ptr) >= lo && (const char *)(ptr) < hi) \
       ? (void *)((char *)&c->engine + ((const char *)(ptr) - lo)) : (void *)(ptr))
 
@@ -9004,9 +9092,11 @@ struct metal_view_chain
    }
    for (i = 0; i < _shader->passes; i++)
    {
-      const pass_semantics_t *sp = &_engine.pass[i].semantics;
+      const pass_semantics_t *sp = media && _engine.pass[i]._viewerState
+         ? &_engine.pass[i].viewer_semantics : &_engine.pass[i].semantics;
       pass_semantics_t       *dp = &c->engine.pass[i].semantics;
-      RARCH_STRUCT_ASSIGN(c->engine.pass[i]._state, _engine.pass[i]._state);
+      RARCH_STRUCT_ASSIGN(c->engine.pass[i]._state, media && _engine.pass[i]._viewerState
+            ? _engine.pass[i]._viewerState : _engine.pass[i]._state);
       *dp          = *sp;
       dp->textures = NULL;
       for (j = 0; j < SLANG_CBUFFER_MAX; j++)
@@ -9100,7 +9190,36 @@ error:
 {
    unsigned dims      = VIDEO_SCALE_PACK(v->width, v->height);
    id<MTLTexture> src = external ? external : _engine.frame.texture[0].view;
+   gfx_media_history_ring_t *history = external && _shader->history_size
+         && c->history_ring.count == _shader->history_size + 1
+      ? &c->history_ring : NULL;
+   bool borrow;
+   if (history && c->engine.history_ring != history)
+      c->history_made = false;
+   if (!history) c->history_ring.valid = false;
+   c->engine.history_ring = history;
    c->engine.media = external != nil;
+   borrow = history && c->media_owner && c->media_owner->_mediaBorrowable;
+   if (borrow && !c->media_owner->_mediaTextureCount)
+   {
+      if (!c->media_owner->_mediaTextures)
+         c->media_owner->_mediaTextures = (__typeof__(c->media_owner->_mediaTextures))calloc(GFX_MAX_FRAME_HISTORY + 2,
+               sizeof(*c->media_owner->_mediaTextures));
+      if (!c->media_owner->_mediaTextures) borrow = false;
+      else
+      {
+         RARCH_STRUCT_ASSIGN(c->media_owner->_mediaTextures[0], src);
+         c->media_owner->_mediaTextureCount = 1;
+      }
+   }
+   if (c->history_borrowed != borrow) c->history_made = false;
+   c->history_borrowed = borrow;
+   if (external)
+      for (unsigned i = 0; i < _shader->passes; i++)
+         hdr_viewer_colour_rows(c->engine.pass[i].viewer_colour_rows,
+               _context.hdrEnabled && external.pixelFormat == MTLPixelFormatRGBA16Float,
+               _shaderEmitsHDR10 || _shaderEmitsHDR16 ? _hdrPaperWhiteNits : [_context hdrMenuNits],
+               _hdrExpandGamut);
 
    c->engine.frame.valid = false;
    if (external && !_shader->history_size)
@@ -9118,6 +9237,9 @@ error:
       unsigned n                     = _shader->history_size + 1;
       id<MTLTexture> front           = c->engine.frame.texture[0].view;
       id<MTLBlitCommandEncoder> bce;
+      texture_t *destination = &c->engine.frame.texture[0];
+      unsigned slot = 0;
+      bool repeated = false;
       if (     !c->history_made
             || !front
             || front.width       != v->width
@@ -9131,18 +9253,32 @@ error:
          td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
          for (k = 0; k < n; k++)
             [self _initTexture:&c->engine.frame.texture[k] withDescriptor:td];
+         if (history)
+            gfx_media_history_ring_init(history, history->order, n);
          c->history_made = true;
+         if (c->media_history) c->media_history->copies = 0;
       }
-      else if (fresh && n > 1)
+      else if (fresh && n > 1 && !history)
       {
          texture_t tmp = c->engine.frame.texture[n - 1];
          for (k = n - 1; k > 0; k--)
             c->engine.frame.texture[k] = c->engine.frame.texture[k - 1];
          c->engine.frame.texture[0] = tmp;
       }
-      if (c->engine.frame.texture[0].view && fresh && !external && _pendingSrc)
+      if (history)
       {
-         id<MTLTexture> dst = c->engine.frame.texture[0].view;
+         repeated = history->valid && !gfx_media_history_needed(c->media_history, 1);
+         slot = gfx_media_history_ring_target(history, repeated);
+         destination = &c->engine.frame.texture[slot];
+         if (!destination->view)
+         {
+            c->history_made = false;
+            if (c->media_history) c->media_history->copies = 0;
+         }
+      }
+      if (destination->view && fresh && !external && _pendingSrc)
+      {
+         id<MTLTexture> dst = destination->view;
          NSUInteger at      = (NSUInteger)v->y * _pendingPitch
             + (NSUInteger)v->x * _bpp;
          bool convert       = (   _format != RPixelFormatBGRA8Unorm
@@ -9187,7 +9323,7 @@ error:
                    bytesPerRow:_pendingPitch];
          if (convert)
             [_context convertFormat:_format from:dst
-                                 to:c->engine.frame.texture[0].view];
+                                 to:destination->view];
          if (!_writtenSeen)
          {
             _writtenSeen = true;
@@ -9195,7 +9331,20 @@ error:
                   "frame written straight in.\n");
          }
       }
-      else if (c->engine.frame.texture[0].view)
+      else if (borrow && destination->view && !repeated)
+      {
+         /* The pool refuses writes to every texture still held here.
+          * Logical aliases share this slot until the ring evicts them. */
+         RARCH_STRUCT_ASSIGN(destination->view, src);
+         destination->size_data.x = v->width;
+         destination->size_data.y = v->height;
+         destination->size_data.z = 1.0f / v->width;
+         destination->size_data.w = 1.0f / v->height;
+         gfx_media_history_written(c->media_history);
+         gfx_media_history_ring_advance(history, slot);
+      }
+      else if (destination->view && !repeated
+            && gfx_media_history_needed(c->media_history, history ? 1 : n))
       {
          bce = [_context.blitCommandBuffer blitCommandEncoder];
          [bce copyFromTexture:src
@@ -9203,12 +9352,19 @@ error:
                   sourceLevel:0
                  sourceOrigin:MTLOriginMake(v->x, v->y, 0)
                    sourceSize:MTLSizeMake(v->width, v->height, 1)
-                    toTexture:c->engine.frame.texture[0].view
+                    toTexture:destination->view
              destinationSlice:0
              destinationLevel:0
             destinationOrigin:MTLOriginMake(0, 0, 0)];
          [bce endEncoding];
+         if (bce)
+         {
+            gfx_media_history_written(c->media_history);
+            if (history) gfx_media_history_ring_advance(history, slot);
+         }
       }
+      if (history && repeated)
+         gfx_media_history_ring_advance(history, slot);
    }
 
    if (c->rt_frame_dims != dims || c->rt_vp_dims != vp_dims)
@@ -9223,7 +9379,7 @@ error:
    c->engine.frame.output_size.z = 1.0f / VIDEO_SCALE_W(vp_dims);
    c->engine.frame.output_size.w = 1.0f / VIDEO_SCALE_H(vp_dims);
 
-   if (!c->engine.frame.texture[0].view)
+   if (!metal_history_texture(&c->engine, 0)->view)
       return;
    [self _chainFeedback:&c->engine];
    [self _chainRender:&c->engine context:_context backBuffer:NO];
@@ -9258,6 +9414,16 @@ error:
       memset(&_engine.pass[i].feedback, 0, sizeof(_engine.pass[i].feedback));
 
       RARCH_STRUCT_ASSIGN(_engine.pass[i]._state, nil);
+      RARCH_STRUCT_ASSIGN(_engine.pass[i]._viewerState, nil);
+      free(_engine.pass[i].semantics.textures);
+      free(_engine.pass[i].viewer_semantics.textures);
+      for (j = 0; j < SLANG_CBUFFER_MAX; j++)
+      {
+         free(_engine.pass[i].semantics.cbuffers[j].uniforms);
+         free(_engine.pass[i].viewer_semantics.cbuffers[j].uniforms);
+      }
+      memset(&_engine.pass[i].semantics, 0, sizeof(_engine.pass[i].semantics));
+      memset(&_engine.pass[i].viewer_semantics, 0, sizeof(_engine.pass[i].viewer_semantics));
 
       for (j = 0; j < SLANG_CBUFFER_MAX; j++)
       {
@@ -9396,185 +9562,207 @@ error:
          semantics_map.uniforms[SLANG_SEMANTIC_ENABLE_HDR] =
                &_engine.pass[i].enable_hdr;
 
-         if (!slang_process(shader, i, RARCH_SHADER_METAL, 20000, &semantics_map, &_engine.pass[i].semantics))
-            return NO;
+         unsigned variants = 1;
+#ifdef HAVE_RSLC
+         if (_hdrEnabled) variants = 2;
+#endif
+         for (unsigned variant = 0; variant < variants; variant++)
+         {
+            pass_semantics_t *sem = variant ? &_engine.pass[i].viewer_semantics
+               : &_engine.pass[i].semantics;
+            semantics_map.viewer_colour = variant != 0;
+            if (variant)
+            {
+               semantics_map.uniforms[SLANG_SEMANTIC_VIEWER_COLOUR0] = _engine.pass[i].viewer_colour_rows;
+               semantics_map.uniforms[SLANG_SEMANTIC_VIEWER_COLOUR1] = _engine.pass[i].viewer_colour_rows + 4;
+               semantics_map.uniforms[SLANG_SEMANTIC_VIEWER_COLOUR2] = _engine.pass[i].viewer_colour_rows + 8;
+            }
+            if (!slang_process(shader, i, RARCH_SHADER_METAL, 20000, &semantics_map, sem))
+               return NO;
 
 #ifdef DEBUG
-         bool save_msl    = true;
+            bool save_msl    = true;
 #else
-         bool save_msl    = false;
+            bool save_msl    = false;
 #endif
-         NSString *vs_src = [NSString stringWithUTF8String:shader->pass[i].source.string.vertex];
-         NSString *fs_src = [NSString stringWithUTF8String:shader->pass[i].source.string.fragment];
+            NSString *vs_src = [NSString stringWithUTF8String:shader->pass[i].source.string.vertex];
+            NSString *fs_src = [NSString stringWithUTF8String:shader->pass[i].source.string.fragment];
 
-         /* Vertex descriptor */
-         @try
-         {
-            NSError *err;
-            MTLVertexDescriptor *vd      = RARCH_AUTORELEASE_R([MTLVertexDescriptor new]);
-            vd.attributes[0].offset      = offsetof(VertexSlang, position);
-            vd.attributes[0].format      = MTLVertexFormatFloat4;
-            vd.attributes[0].bufferIndex = 4;
-            vd.attributes[1].offset      = offsetof(VertexSlang, texCoord);
-            vd.attributes[1].format      = MTLVertexFormatFloat2;
-            vd.attributes[1].bufferIndex = 4;
-            vd.layouts[4].stride         = sizeof(VertexSlang);
-            vd.layouts[4].stepFunction   = MTLVertexStepFunctionPerVertex;
-
-            MTLRenderPipelineDescriptor *psd = RARCH_AUTORELEASE_R([MTLRenderPipelineDescriptor new]);
-
-            psd.label = [[NSString stringWithUTF8String:shader->pass[i].source.path]
-                          stringByReplacingOccurrencesOfString:shadersPath withString:@""];
-
-            MTLRenderPipelineColorAttachmentDescriptor *ca = psd.colorAttachments[0];
-
-            /* Pipeline colour-attachment format must match the render target
-             * the pass will bind.  For intermediate passes this is whatever
-             * the shader asked for, optimised; for the last pass it's the
-             * drawable format in SDR mode, or the HDR offscreen format in
-             * HDR mode.
-             *
-             * Shader-emitted HDR: if the shader preset explicitly requested
-             * A2B10G10R10 (HDR10 PQ) or R16G16B16A16_SFLOAT (FP16 HDR16) as
-             * its last-pass format, honour that even when HDR is on — the
-             * composite fragment switches paths based on that via
-             * Context.setHDRShaderEmitsHDR10/emitsHDR16. */
-            BOOL lastPass = (i == shader->passes - 1);
-            MTLPixelFormat fmt = SelectOptimalPixelFormat(glslang_format_to_metal(_engine.pass[i].semantics.format));
-            BOOL passEmitsHDR10 = NO;
-            BOOL passEmitsHDR16 = NO;
-            if (lastPass)
+            /* Vertex descriptor */
+            @try
             {
-               /* Only a format the shader declared itself (#pragma format)
-                * means the shader performed its own HDR encode.  A format
-                * derived from preset FBO flags (float_framebuffer /
-                * rgb10_framebuffer) carries no such intent, so it must not
-                * put the composite pass into passthrough. */
-               if (_engine.pass[i].semantics.explicit_format)
+               NSError *err;
+               MTLVertexDescriptor *vd      = RARCH_AUTORELEASE_R([MTLVertexDescriptor new]);
+               vd.attributes[0].offset      = offsetof(VertexSlang, position);
+               vd.attributes[0].format      = MTLVertexFormatFloat4;
+               vd.attributes[0].bufferIndex = 4;
+               vd.attributes[1].offset      = offsetof(VertexSlang, texCoord);
+               vd.attributes[1].format      = MTLVertexFormatFloat2;
+               vd.attributes[1].bufferIndex = 4;
+               vd.layouts[4].stride         = sizeof(VertexSlang);
+               vd.layouts[4].stepFunction   = MTLVertexStepFunctionPerVertex;
+
+               MTLRenderPipelineDescriptor *psd = RARCH_AUTORELEASE_R([MTLRenderPipelineDescriptor new]);
+
+               psd.label = [[NSString stringWithUTF8String:shader->pass[i].source.path]
+                             stringByReplacingOccurrencesOfString:shadersPath withString:@""];
+
+               MTLRenderPipelineColorAttachmentDescriptor *ca = psd.colorAttachments[0];
+
+               /* Pipeline colour-attachment format must match the render target
+                * the pass will bind.  For intermediate passes this is whatever
+                * the shader asked for, optimised; for the last pass it's the
+                * drawable format in SDR mode, or the HDR offscreen format in
+                * HDR mode.
+                *
+                * Shader-emitted HDR: if the shader preset explicitly requested
+                * A2B10G10R10 (HDR10 PQ) or R16G16B16A16_SFLOAT (FP16 HDR16) as
+                * its last-pass format, honour that even when HDR is on — the
+                * composite fragment switches paths based on that via
+                * Context.setHDRShaderEmitsHDR10/emitsHDR16. */
+               BOOL lastPass = (i == shader->passes - 1);
+               MTLPixelFormat fmt = SelectOptimalPixelFormat(glslang_format_to_metal(_engine.pass[i].semantics.format));
+               BOOL passEmitsHDR10 = NO;
+               BOOL passEmitsHDR16 = NO;
+               if (lastPass)
                {
-                  if (   _engine.pass[i].semantics.format == SLANG_FORMAT_A2B10G10R10_UNORM_PACK32
-                      || _engine.pass[i].semantics.format == SLANG_FORMAT_A2B10G10R10_UINT_PACK32)
-                     passEmitsHDR10 = YES;
-                  else if (_engine.pass[i].semantics.format == SLANG_FORMAT_R16G16B16A16_SFLOAT)
-                     passEmitsHDR16 = YES;
+                  /* Only a format the shader declared itself (#pragma format)
+                   * means the shader performed its own HDR encode.  A format
+                   * derived from preset FBO flags (float_framebuffer /
+                   * rgb10_framebuffer) carries no such intent, so it must not
+                   * put the composite pass into passthrough. */
+                  if (_engine.pass[i].semantics.explicit_format)
+                  {
+                     if (   _engine.pass[i].semantics.format == SLANG_FORMAT_A2B10G10R10_UNORM_PACK32
+                         || _engine.pass[i].semantics.format == SLANG_FORMAT_A2B10G10R10_UINT_PACK32)
+                        passEmitsHDR10 = YES;
+                     else if (_engine.pass[i].semantics.format == SLANG_FORMAT_R16G16B16A16_SFLOAT)
+                        passEmitsHDR16 = YES;
+                  }
+
+                  if (video_shader_get_hdr_mode(shader) >= 0)
+                  {
+                     passEmitsHDR10 = video_shader_get_hdr_mode(shader) == 1;
+                     passEmitsHDR16 = video_shader_get_hdr_mode(shader) == 2;
+                  }
+
+                  /* Method-scope flags — will be pushed to Context after the loop. */
+                  _shaderEmitsHDR10 = passEmitsHDR10;
+                  _shaderEmitsHDR16 = passEmitsHDR16;
+
+                  if (_hdrEnabled)
+                  {
+                     /* Match RT format picked in _updateRenderTargets. */
+                     if (passEmitsHDR10)
+                        fmt = MTLPixelFormatRGB10A2Unorm;
+                     else
+                        fmt = MTLPixelFormatRGBA16Float;
+                  }
                }
+               ca.pixelFormat = fmt;
 
-               if (video_shader_get_hdr_mode(shader) >= 0)
-               {
-                  passEmitsHDR10 = video_shader_get_hdr_mode(shader) == 1;
-                  passEmitsHDR16 = video_shader_get_hdr_mode(shader) == 2;
-               }
+               /* TODO/FIXME (sgc): confirm we never need blending for render passes */
+               ca.blendingEnabled             = NO;
+               ca.sourceAlphaBlendFactor      = MTLBlendFactorSourceAlpha;
+               ca.sourceRGBBlendFactor        = MTLBlendFactorSourceAlpha;
+               ca.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+               ca.destinationRGBBlendFactor   = MTLBlendFactorOneMinusSourceAlpha;
 
-               /* Method-scope flags — will be pushed to Context after the loop. */
-               _shaderEmitsHDR10 = passEmitsHDR10;
-               _shaderEmitsHDR16 = passEmitsHDR16;
+               psd.sampleCount                = 1;
+               psd.vertexDescriptor           = vd;
 
-               if (_hdrEnabled)
-               {
-                  /* Match RT format picked in _updateRenderTargets. */
-                  if (passEmitsHDR10)
-                     fmt = MTLPixelFormatRGB10A2Unorm;
-                  else
-                     fmt = MTLPixelFormatRGBA16Float;
-               }
-            }
-            ca.pixelFormat = fmt;
-
-            /* TODO/FIXME (sgc): confirm we never need blending for render passes */
-            ca.blendingEnabled             = NO;
-            ca.sourceAlphaBlendFactor      = MTLBlendFactorSourceAlpha;
-            ca.sourceRGBBlendFactor        = MTLBlendFactorSourceAlpha;
-            ca.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-            ca.destinationRGBBlendFactor   = MTLBlendFactorOneMinusSourceAlpha;
-
-            psd.sampleCount                = 1;
-            psd.vertexDescriptor           = vd;
-
-            id<MTLLibrary>             lib = RARCH_AUTORELEASE_R([_context.device newLibraryWithSource:vs_src options:nil error:&err]);
-            if (err != nil)
-            {
-               if (lib == nil)
-               {
-                  save_msl = true;
-                  RARCH_ERR("[Metal] Unable to compile vertex shader: %s.\n", err.localizedDescription.UTF8String);
-                  return NO;
-               }
-#if DEBUG
-               RARCH_WARN("[Metal] Warnings compiling vertex shader: %s.\n", err.localizedDescription.UTF8String);
-#endif
-            }
-
-            psd.vertexFunction = RARCH_AUTORELEASE_R([lib newFunctionWithName:@"main0"]);
-
-            lib = RARCH_AUTORELEASE_R([_context.device newLibraryWithSource:fs_src options:nil error:&err]);
-            if (err != nil)
-            {
-               if (lib == nil)
-               {
-                  save_msl = true;
-                  RARCH_ERR("[Metal] Unable to compile fragment shader: %s.\n", err.localizedDescription.UTF8String);
-                  return NO;
-               }
-#if DEBUG
-               RARCH_WARN("[Metal] Warnings compiling fragment shader: %s.\n", err.localizedDescription.UTF8String);
-#endif
-            }
-            psd.fragmentFunction = RARCH_AUTORELEASE_R([lib newFunctionWithName:@"main0"]);
-
-            RARCH_STRUCT_ASSIGN(_engine.pass[i]._state,
-                          RARCH_AUTORELEASE_R([_context.device newRenderPipelineStateWithDescriptor:psd error:&err]));
-            if (err != nil)
-            {
-               save_msl = true;
-               RARCH_ERR("[Metal] Error creating pipeline state for pass %d: %s.\n", i,
-                         err.localizedDescription.UTF8String);
-               return NO;
-            }
-
-            for (unsigned j = 0; j < SLANG_CBUFFER_MAX; j++)
-            {
-               unsigned int size = _engine.pass[i].semantics.cbuffers[j].size;
-               if (size == 0)
-                  continue;
-
-                id<MTLBuffer> buf = RARCH_AUTORELEASE_R([_context.device newBufferWithLength:size options:PLATFORM_METAL_RESOURCE_STORAGE_MODE]);
-               RARCH_STRUCT_ASSIGN(_engine.pass[i].buffers[j], buf);
-            }
-         } @finally
-         {
-            if (save_msl)
-            {
-               NSError *err = nil;
-               NSString *basePath = [[NSString stringWithUTF8String:shader->pass[i].source.path] stringByDeletingPathExtension];
-
-               /* Saving Metal shader files... */
-
-               [vs_src writeToFile:[basePath stringByAppendingPathExtension:@"vs.metal"]
-                        atomically:NO
-                          encoding:NSStringEncodingConversionAllowLossy
-                             error:&err];
+               id<MTLLibrary>             lib = RARCH_AUTORELEASE_R([_context.device newLibraryWithSource:vs_src options:nil error:&err]);
                if (err != nil)
                {
-                  RARCH_ERR("[Metal] Unable to save vertex shader source: %s.\n", err.localizedDescription.UTF8String);
+                  if (lib == nil)
+                  {
+                     save_msl = true;
+                     RARCH_ERR("[Metal] Unable to compile vertex shader: %s.\n", err.localizedDescription.UTF8String);
+                     return NO;
+                  }
+#if DEBUG
+                  RARCH_WARN("[Metal] Warnings compiling vertex shader: %s.\n", err.localizedDescription.UTF8String);
+#endif
                }
 
-               err = nil;
-               [fs_src writeToFile:[basePath stringByAppendingPathExtension:@"fs.metal"]
-                        atomically:NO
-                          encoding:NSStringEncodingConversionAllowLossy
-                             error:&err];
+               psd.vertexFunction = RARCH_AUTORELEASE_R([lib newFunctionWithName:@"main0"]);
+
+               lib = RARCH_AUTORELEASE_R([_context.device newLibraryWithSource:fs_src options:nil error:&err]);
                if (err != nil)
                {
-                  RARCH_ERR("[Metal] Unable to save fragment shader source: %s.\n",
+                  if (lib == nil)
+                  {
+                     save_msl = true;
+                     RARCH_ERR("[Metal] Unable to compile fragment shader: %s.\n", err.localizedDescription.UTF8String);
+                     return NO;
+                  }
+#if DEBUG
+                  RARCH_WARN("[Metal] Warnings compiling fragment shader: %s.\n", err.localizedDescription.UTF8String);
+#endif
+               }
+               psd.fragmentFunction = RARCH_AUTORELEASE_R([lib newFunctionWithName:@"main0"]);
+
+               id<MTLRenderPipelineState> state = RARCH_AUTORELEASE_R(
+                     [_context.device newRenderPipelineStateWithDescriptor:psd error:&err]);
+               if (variant)
+                  RARCH_STRUCT_ASSIGN(_engine.pass[i]._viewerState, state);
+               else
+                  RARCH_STRUCT_ASSIGN(_engine.pass[i]._state, state);
+               if (err != nil)
+               {
+                  save_msl = true;
+                  RARCH_ERR("[Metal] Error creating pipeline state for pass %d: %s.\n", i,
                             err.localizedDescription.UTF8String);
+                  return NO;
                }
+
+            } @finally
+            {
+               if (save_msl)
+               {
+                  NSError *err = nil;
+                  NSString *basePath = [[NSString stringWithUTF8String:shader->pass[i].source.path] stringByDeletingPathExtension];
+
+                  /* Saving Metal shader files... */
+
+                  [vs_src writeToFile:[basePath stringByAppendingPathExtension:@"vs.metal"]
+                           atomically:NO
+                             encoding:NSStringEncodingConversionAllowLossy
+                                error:&err];
+                  if (err != nil)
+                  {
+                     RARCH_ERR("[Metal] Unable to save vertex shader source: %s.\n", err.localizedDescription.UTF8String);
+                  }
+
+                  err = nil;
+                  [fs_src writeToFile:[basePath stringByAppendingPathExtension:@"fs.metal"]
+                           atomically:NO
+                             encoding:NSStringEncodingConversionAllowLossy
+                                error:&err];
+                  if (err != nil)
+                  {
+                     RARCH_ERR("[Metal] Unable to save fragment shader source: %s.\n",
+                               err.localizedDescription.UTF8String);
+                  }
+               }
+
+               free(shader->pass[i].source.string.vertex);
+               free(shader->pass[i].source.string.fragment);
+
+               shader->pass[i].source.string.vertex   = NULL;
+               shader->pass[i].source.string.fragment = NULL;
             }
-
-            free(shader->pass[i].source.string.vertex);
-            free(shader->pass[i].source.string.fragment);
-
-            shader->pass[i].source.string.vertex   = NULL;
-            shader->pass[i].source.string.fragment = NULL;
+         }
+         for (unsigned j = 0; j < SLANG_CBUFFER_MAX; j++)
+         {
+            unsigned size = _engine.pass[i].semantics.cbuffers[j].size;
+            if (_engine.pass[i].viewer_semantics.cbuffers[j].size > size)
+               size = _engine.pass[i].viewer_semantics.cbuffers[j].size;
+            if (!size) continue;
+            id<MTLBuffer> buf = RARCH_AUTORELEASE_R([_context.device
+                  newBufferWithLength:size options:PLATFORM_METAL_RESOURCE_STORAGE_MODE]);
+            if (!buf) return NO;
+            RARCH_STRUCT_ASSIGN(_engine.pass[i].buffers[j], buf);
          }
       }
       
@@ -10220,9 +10408,16 @@ static uintptr_t metal_load_texture_internal(void *video_data, void *data,
                      filter:filter_type]))
                || metal_planar_update(md, t, img) != VIDEO_TEXTURE_UPDATE_DONE)
             return 0;
+         t->_mediaHistory.managed = true;
+         t->_mediaBorrowable = true;
          return (uintptr_t)RARCH_BRIDGE_RETAINED(t);
       }
       t = [md.context newTexture:image filter:filter_type];
+      if (t)
+      {
+         t->_mediaHistory.managed = true;
+         t->_mediaBorrowable = true;
+      }
       return (uintptr_t)RARCH_BRIDGE_RETAINED(RARCH_AUTORELEASE_R(t));
    }
 }
@@ -10333,6 +10528,43 @@ static bool metal_texture_staging(Texture *t, NSUInteger len)
       return false;
    t.staging = RARCH_AUTORELEASE_R(buf);
    return true;
+}
+
+/* Same-format upload target for the bounded viewer pool. No wait and no
+ * copy of the old pixels: the pending upload supplies the entire image. */
+static id<MTLTexture> metal_media_new_texture(id<MTLTexture> source)
+{
+   MTLTextureDescriptor *td = [MTLTextureDescriptor
+      texture2DDescriptorWithPixelFormat:source.pixelFormat
+      width:source.width height:source.height mipmapped:NO];
+   td.usage = source.usage;
+   td.storageMode = source.storageMode;
+   return RARCH_AUTORELEASE_R([source.device newTextureWithDescriptor:td]);
+}
+
+static id<MTLTexture> metal_media_writable(MetalDriver *md, Texture *t)
+{
+   metal_view_chain_t *c;
+   unsigned i, j;
+   id<MTLTexture> tex;
+   if (!t->_mediaTextureCount || !md.views
+         || !(c = md.views->media_chain) || !c->history_borrowed)
+      return t.texture;
+   for (i = 0; i < t->_mediaTextureCount; i++)
+   {
+      tex = t->_mediaTextures[i];
+      for (j = 0; j < c->history_ring.count; j++)
+         if (c->engine.frame.texture[j].view == tex) break;
+      if (j == c->history_ring.count) return tex;
+   }
+   /* At most history-size + 1 versions are retained by the chain. One
+    * additional version lets uploads proceed without stealing a reader. */
+   if (t->_mediaTextureCount == GFX_MAX_FRAME_HISTORY + 2
+         || !(tex = metal_media_new_texture(t.texture)))
+      return nil;
+   RARCH_STRUCT_ASSIGN(t->_mediaTextures[t->_mediaTextureCount], tex);
+   t->_mediaTextureCount++;
+   return tex;
 }
 
 /* A planar frame into planar texture @t: its planes copied once into a
@@ -10457,9 +10689,19 @@ static enum video_texture_update metal_planar_encode(Context *context,
 static enum video_texture_update metal_planar_update(MetalDriver *md,
       Texture *t, const struct texture_image *ti)
 {
+   enum video_texture_update result;
+   id<MTLTexture> tex;
    if (!t->_planar)
       return VIDEO_TEXTURE_UPDATE_REFUSED;
-   return metal_planar_encode(md.context, t, t.texture, ti);
+   tex = metal_media_writable(md, t);
+   if (!tex) return VIDEO_TEXTURE_UPDATE_REFUSED;
+   result = metal_planar_encode(md.context, t, tex, ti);
+   if (result == VIDEO_TEXTURE_UPDATE_DONE)
+   {
+      t.texture = tex;
+      t->_mediaHistory.copies = 0;
+   }
+   return result;
 }
 
 @implementation FrameView (MoviePlanes)
@@ -10560,13 +10802,16 @@ static enum video_texture_update metal_update_texture_internal(
          off = (NSUInteger)slot * len;
          if (!(cb = md.context.blitCommandBuffer))
             return VIDEO_TEXTURE_UPDATE_REFUSED;
+         if (!(tex = metal_media_writable(md, t)))
+            return VIDEO_TEXTURE_UPDATE_REFUSED;
          if (!(t->_stagingLent & (1u << slot)))
             memcpy((uint8_t *)t.staging.contents + off, ti->pixels, len);
 #if TARGET_OS_OSX
          if (t.staging.storageMode == MTLStorageModeManaged)
             [t.staging didModifyRange:NSMakeRange(off, len)];
 #endif
-         bce = [cb blitCommandEncoder];
+         if (!(bce = [cb blitCommandEncoder]))
+            return VIDEO_TEXTURE_UPDATE_REFUSED;
          [bce copyFromBuffer:t.staging
                 sourceOffset:off
            sourceBytesPerRow:bpp * ti->width
@@ -10577,6 +10822,8 @@ static enum video_texture_update metal_update_texture_internal(
             destinationLevel:0
            destinationOrigin:MTLOriginMake(0, 0, 0)];
          [bce endEncoding];
+         t.texture = tex;
+         t->_mediaHistory.copies = 0;
          __atomic_store_n(&t->_stagingBusy[slot], 1, __ATOMIC_RELEASE);
          {
             /* The slot is free again when this command buffer is done
@@ -10897,7 +11144,8 @@ static bool metal_supports_texture_format(void *video_data,
    if (fmt == TEXTURE_GPU_FORMAT_RGBA16F)
       return video_data != NULL;
    /* Converted by the planar kernel, which every Metal device runs */
-   if (fmt == TEXTURE_GPU_FORMAT_YUV420)
+   if (fmt == TEXTURE_GPU_FORMAT_YUV420
+         || fmt == TEXTURE_GPU_FORMAT_YUV420_STRIDED)
    {
       MetalDriver *md = (__bridge MetalDriver *)video_data;
       return md && [md.context planarAvailable];
@@ -10952,6 +11200,7 @@ static uintptr_t metal_load_texture_compressed(void *video_data,
       t = [md.context newTextureCompressed:tc filter:filter_type];
       if (!t)
          return 0;
+      t->_mediaHistory.managed = true;
       return (uintptr_t)RARCH_BRIDGE_RETAINED(RARCH_AUTORELEASE_R(t));
    }
 #else
@@ -11322,13 +11571,16 @@ static bool gfx_display_metal_media_shader_draw(void *data, uintptr_t image,
    struct retro_video_view view;
    struct metal_views_draw draw;
    video_views_rect_t rect;
+   float colour[16] = {0};
    id<MTLRenderPipelineState> saved;
    if (!md || !texture || !vs->media_shader_enabled || !md.frameView.shader)
       return false;
+   if (md.context.hdrEnabled && texture.texture.pixelFormat == MTLPixelFormatRGBA16Float
+         && ![md.frameView hasViewerShader]) return false;
    if (!vs->media_chain && !vs->media_shader_attempted)
    {
       vs->media_shader_attempted = true;
-      vs->media_chain = [md.frameView makeViewChain];
+      vs->media_chain = [md.frameView makeViewChainForMedia:YES];
    }
    if (!vs->media_chain) return false;
    if (!vs->tried) metal_views_init(vs);
@@ -11336,8 +11588,15 @@ static bool gfx_display_metal_media_shader_draw(void *data, uintptr_t image,
    memset(&view, 0, sizeof(view));
    view.width = VIDEO_SCALE_W(source_dims);
    view.height = VIDEO_SCALE_H(source_dims);
+   gfx_media_history_begin(&texture->_mediaHistory, (uintptr_t)vs->media_chain,
+         vs->media_chain->media_source == image, vs->media_chain->history_made);
+   vs->media_chain->media_source = image;
+   vs->media_chain->media_history = &texture->_mediaHistory;
+   vs->media_chain->media_owner = texture;
    [md.frameView renderExternalViewChain:vs->media_chain source:texture.texture
          view:&view viewport:dims fresh:true];
+   vs->media_chain->media_history = NULL;
+   vs->media_chain->media_owner = nil;
    draw.video_info = NULL;
    draw.rce = md.context.rce;
    draw.sampler = texture.sampler;
@@ -11346,7 +11605,14 @@ static bool gfx_display_metal_media_shader_draw(void *data, uintptr_t image,
          - VIDEO_POS_Y(pos) - (int)VIDEO_SCALE_H(dims));
    rect.dims = dims;
    saved = vs->rect;
-   if (md.context.hdrEnabled) vs->rect = vs->media_rect16;
+   if (md.context.hdrEnabled)
+   {
+      vs->rect = vs->media_rect16;
+      hdr_viewer_colour_rows(colour, true, [md.context hdrMenuNits],
+            [md.context hdrExpandGamut]);
+      colour[12] = (float)[md.frameView viewerOutputMode];
+      [draw.rce setFragmentBytes:colour length:sizeof(colour) atIndex:1];
+   }
    metal_views_draw_pass(vs, &draw, vs->media_chain, &rect, &rect);
    vs->rect = saved;
    return true;

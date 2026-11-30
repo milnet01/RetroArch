@@ -56,6 +56,7 @@
 #include <android/log.h>
 #include <android/native_window_jni.h>
 #include <sys/system_properties.h>
+#include <sys/stat.h>
 #include <lists/string_list.h>
 #include "../../audio/common/android_audio.h"
 #ifdef HAVE_AAUDIO
@@ -150,6 +151,10 @@ static char app_dir[DIR_MAX_LENGTH];
 static char apk_dir[DIR_MAX_LENGTH];
 /* Where cores may load from: dataDir and nativeLibraryDir, realpath'd */
 static char android_core_dirs[2][DIR_MAX_LENGTH];
+/* dataDir by device and inode: it can be mounted at a second path that
+ * realpath doesn't map to the first (/data/data beside /data/user/0 on
+ * some devices) */
+static struct stat android_data_dir_stat;
 /* And any "<package>-" code folder of ours in the install folder:
  * Play installs move the code folder mid-session. */
 static char android_install_dir[DIR_MAX_LENGTH];
@@ -194,6 +199,10 @@ static pid_t speak_stopping[NARRATOR_STOPPING_MAX];
  * between a handler and the thread it interrupted. Lock-free for int,
  * so usable in the handler. */
 static retro_atomic_int_t unix_sighandler_quit = RETRO_ATOMIC_INT_INITIALIZER(0);
+/* The signals alone: the window system's own quit requests also land in
+ * unix_sighandler_quit, and a video driver coming up clears those, but
+ * never a signal that arrived meanwhile. */
+static retro_atomic_int_t unix_sighandler_signals = RETRO_ATOMIC_INT_INITIALIZER(0);
 
 #ifndef ANDROID
 static enum frontend_fork unix_fork_mode = FRONTEND_FORK_NONE;
@@ -332,6 +341,19 @@ void android_second_display_request(unsigned ordinal, bool given_up)
       retro_atomic_store_release_int(&second->released, (int)number);
    CALL_VOID_METHOD_PARAM(env, android_app->activity->clazz,
          android_app->setSecondDisplay, (jint)ordinal, (jint)number);
+}
+
+bool android_second_surface_renew(int generation)
+{
+   JNIEnv *env;
+   struct android_app *android_app = (struct android_app*)g_android;
+
+   if (     !android_app || !android_app->renewSecondSurface
+         || !(env = jni_thread_getenv()))
+      return false;
+   CALL_VOID_METHOD_PARAM(env, android_app->activity->clazz,
+         android_app->renewSecondSurface, (jint)generation);
+   return true;
 }
 
 void android_blank_displays_request(const int *ids, unsigned count)
@@ -491,7 +513,7 @@ JNIEXPORT void JNICALL Java_com_retroarch_browser_retroactivity_SecondDisplayCon
 
 JNIEXPORT jint JNICALL Java_com_retroarch_browser_retroactivity_SecondDisplayController_nativeSurfaceChanged(
       JNIEnv *env, jclass clazz, jobject surface, jint width, jint height,
-      jint request)
+      jint request, jfloat peak_nits)
 {
    ANativeWindow *window;
    struct android_second_surface *node;
@@ -537,6 +559,7 @@ JNIEXPORT jint JNICALL Java_com_retroarch_browser_retroactivity_SecondDisplayCon
    }
    node->window                       = window;
    node->dims                         = dims;
+   node->peak_nits                    = (float)peak_nits;
    node->generation                   = generation;
    node->request                      = (int)request;
    android_app->posted_second_window  = window;
@@ -1586,7 +1609,8 @@ static void android_env_derive_application_info(JNIEnv *env, jobject activity)
                   (jstring)(*env)->GetObjectField(env, appinfo, fid),
                   android_core_dirs[i], sizeof(android_core_dirs[i]))
             || !path_resolve_realpath(android_core_dirs[i],
-                  sizeof(android_core_dirs[i]), true))
+                  sizeof(android_core_dirs[i]), true)
+            || (!i && stat(android_core_dirs[i], &android_data_dir_stat)))
          *android_core_dirs[i] = '\0';
       __android_log_print(ANDROID_LOG_INFO,
          "RetroArch", "[ENV] Core folder: \"%s\".\n", android_core_dirs[i]);
@@ -1610,9 +1634,11 @@ static void android_env_derive_application_info(JNIEnv *env, jobject activity)
    (*env)->DeleteLocalRef(env, appinfo);
 }
 
-static bool android_core_real_path_allowed(const char *real_path)
+static bool android_core_real_path_allowed(char *real_path, size_t len)
 {
+   struct stat st;
    const char *s;
+   char *slash;
    size_t _len;
    size_t i;
 
@@ -1623,6 +1649,28 @@ static bool android_core_real_path_allowed(const char *real_path)
             && !strncmp(real_path, android_core_dirs[i], _len)
             && real_path[_len] == '/')
          return true;
+   }
+   /* Or under dataDir mounted elsewhere: rewritten to dataDir's own
+    * path, so the open doesn't go back through folders another app may
+    * swap. The rest is inside dataDir, which only the app writes. */
+   _len = strlen(android_core_dirs[0]);
+   for (slash = real_path + 1; _len && (slash = strchr(slash, '/')); slash++)
+   {
+      int ret;
+      *slash = '\0';
+      ret    = lstat(real_path, &st);
+      *slash = '/';
+      if (     !ret
+            && st.st_dev == android_data_dir_stat.st_dev
+            && st.st_ino == android_data_dir_stat.st_ino)
+      {
+         size_t rest = strlen(slash) + 1;
+         if (_len + rest > len)
+            return false;
+         memmove(real_path + _len, slash, rest);
+         memcpy(real_path, android_core_dirs[0], _len);
+         return true;
+      }
    }
    /* <install dir>/[~~X/]<package>-Y/... */
    _len = strlen(android_install_dir);
@@ -1648,7 +1696,7 @@ bool android_core_path_resolve(const char *path, char *s, size_t len)
    if (     !path || !*path
          || strlcpy(s, path, len) >= len
          || !path_resolve_realpath(s, len, true)
-         || !android_core_real_path_allowed(s))
+         || !android_core_real_path_allowed(s, len))
    {
       if (len)
          *s = '\0';
@@ -3478,6 +3526,9 @@ static void frontend_unix_get_env(int *argc,
             fill_pathname_join(g_defaults.dirs[DEFAULT_DIR_DATABASE],
                   app_dir, "database/rdb",
                   sizeof(g_defaults.dirs[DEFAULT_DIR_DATABASE]));
+            fill_pathname_join(g_defaults.dirs[DEFAULT_DIR_CHEATS],
+                  app_dir, "cheats",
+                  sizeof(g_defaults.dirs[DEFAULT_DIR_CHEATS]));
             fill_pathname_join(g_defaults.dirs[DEFAULT_DIR_WALLPAPERS],
                   app_dir, "assets/wallpapers",
                   sizeof(g_defaults.dirs[DEFAULT_DIR_WALLPAPERS]));
@@ -3538,9 +3589,9 @@ static void frontend_unix_get_env(int *argc,
             fill_pathname_join(g_defaults.dirs[DEFAULT_DIR_PLAYLIST],
                   parent_path, "playlists",
                   sizeof(g_defaults.dirs[DEFAULT_DIR_PLAYLIST]));
-            fill_pathname_join(g_defaults.dirs[DEFAULT_DIR_CHEATS],
+            fill_pathname_join(g_defaults.dirs[DEFAULT_DIR_CHEATS_USER],
                   parent_path, "cheats",
-                  sizeof(g_defaults.dirs[DEFAULT_DIR_CHEATS]));
+                  sizeof(g_defaults.dirs[DEFAULT_DIR_CHEATS_USER]));
 
             fill_pathname_join(g_defaults.dirs[DEFAULT_DIR_CACHE],
                   parent_path, "temp",
@@ -4168,6 +4219,8 @@ static void frontend_unix_init(void *data)
          "hideKeyboard", "()V");
    GET_METHOD_ID(env, android_app->setSecondDisplay, class,
          "setSecondDisplay", "(II)V");
+   GET_METHOD_ID(env, android_app->renewSecondSurface, class,
+         "renewSecondSurface", "(I)V");
    GET_METHOD_ID(env, android_app->moveToDisplay, class,
          "moveToDisplay", "(II)V");
    GET_METHOD_ID(env, android_app->setBlankDisplays, class,
@@ -4700,6 +4753,7 @@ static void frontend_unix_sighandler(int sig)
    VALGRIND_PRINTF_BACKTRACE("SIGINT");
 #endif
    (void)sig;
+   retro_atomic_fetch_add_int(&unix_sighandler_signals, 1);
    quit = retro_atomic_fetch_add_int(&unix_sighandler_quit, 1) + 1;
    if (quit == 1)
    {
@@ -4740,7 +4794,13 @@ static void frontend_unix_set_signal_handler_state(int value)
 
 static void frontend_unix_destroy_signal_handler_state(void)
 {
-   retro_atomic_store_release_int(&unix_sighandler_quit, 0);
+   int signals;
+   /* again if a signal lands between the read and the store */
+   do
+   {
+      signals = retro_atomic_load_acquire_int(&unix_sighandler_signals);
+      retro_atomic_store_release_int(&unix_sighandler_quit, signals);
+   } while (retro_atomic_load_acquire_int(&unix_sighandler_signals) != signals);
 }
 
 #ifdef ANDROID

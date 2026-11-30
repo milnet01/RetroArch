@@ -786,7 +786,8 @@ check "conversion: allegrex" "$HOSTOFF -U__SSE__ -U__SSE2__ -U__AVX2__ -U__AVX51
 # the stubs already here and shed the host identity like the ones
 # above.
 MENUGFX="gfx/video_driver.c gfx/gfx_display.c gfx/gfx_widgets.c \
- gfx/gfx_thumbnail.c gfx/gfx_surface.c gfx/gfx_surface_player.c \
+ gfx/gfx_thumbnail.c gfx/gfx_thumbnail_match.c gfx/gfx_thumbnail_results.c \
+ gfx/gfx_surface.c gfx/gfx_surface_player.c \
  gfx/video_thread_wrapper.c menu/drivers/xmb.c menu/drivers/ozone.c menu/drivers/materialui.c"
 MG_BASE="-DHAVE_XMB -DHAVE_OZONE -DHAVE_MATERIALUI -DHAVE_RGUI \
  -DHAVE_GFX_WIDGETS -DHAVE_OVERLAY -DHAVE_CONFIGFILE -DRARCH_CONSOLE \
@@ -1144,6 +1145,17 @@ check_gates "griffin: HAVE_RETROSMB + cloud sync"  "$UIDEFS -DRARCH_INTERNAL -DH
 # collides here, so this lane carries as much of griffin as a host can.
 GRIFFIN_FULL="-DRARCH_INTERNAL -DHAVE_GRIFFIN=1 -DHAVE_MENU -DHAVE_RGUI -DHAVE_XMB -DHAVE_OZONE -DHAVE_MATERIALUI -DHAVE_GFX_WIDGETS -DHAVE_OVERLAY -DHAVE_CONFIGFILE -DHAVE_CHEEVOS -DRC_DISABLE_LUA -DHAVE_RUNAHEAD -DHAVE_REWIND -DHAVE_PATCH -DHAVE_XDELTA -DHAVE_CHEATS -DHAVE_SCREENSHOTS -DHAVE_TRANSLATE -DHAVE_LIBRETRODB -DHAVE_DYNAMIC -DHAVE_DYLIB -DHAVE_THREADS -DHAVE_AUDIOMIXER -DHAVE_DSP_FILTER -DHAVE_VIDEO_FILTER -DHAVE_RWAV -DHAVE_RFLAC -DHAVE_RVORBIS -DHAVE_RMP3 -DHAVE_RAC3 -DHAVE_RPNG -DHAVE_RJPEG -DHAVE_RBMP -DHAVE_RTGA -DHAVE_RGIF -DHAVE_RWEBP -DHAVE_RDDS -DHAVE_RZSTD -DHAVE_7ZIP -DHAVE_CHD -DHAVE_RCHD -DHAVE_STB_FONT -DHAVE_NETWORKING -DHAVE_IFINFO -DHAVE_NETWORK_CMD -DHAVE_NETPLAYDISCOVERY -DHAVE_ONLINE_UPDATER -DHAVE_UPDATE_ASSETS -DHAVE_UPDATE_CORES -DHAVE_UPDATE_CORE_INFO -DHAVE_CORE_INFO_CACHE -DHAVE_CLOUDSYNC -DHAVE_S3 -DHAVE_CRYPTO -DHAVE_KEYCHAIN -DHAVE_SSL -DHAVE_RETROSSL -DHAVE_SMBCLIENT -DHAVE_RETROSMB -DHAVE_NFSCLIENT -DHAVE_RETRONFS -DHAVE_LANGEXTRA -DHAVE_SHADERPIPELINE -DHAVE_GLSL -DHAVE_OPENGL -D_GNU_SOURCE"
 check_gates "griffin: full unity (every codec + network stack)" "$UIDEFS $GRIFFIN_FULL" griffin/griffin.c
+check_gates "griffin: full unity + built-in filters" \
+   "$UIDEFS $GRIFFIN_FULL -DHAVE_FILTERS_BUILTIN" griffin/griffin.c
+GRIFFIN_MUSIC="-DRARCH_INTERNAL -DHAVE_GRIFFIN=1 -DHAVE_MENU -DHAVE_RGUI -DHAVE_AUDIOMIXER -DHAVE_CONFIGFILE -DHAVE_RWAV -D_GNU_SOURCE"
+check_gates "griffin: music + built-in DSP (Android)" \
+   "$UIDEFS $GRIFFIN_MUSIC -DHAVE_FILTERS_BUILTIN -DHAVE_DSP_FILTER" griffin/griffin.c
+check_gates "griffin: music + built-in filters, no DSP" \
+   "$UIDEFS $GRIFFIN_MUSIC -DHAVE_FILTERS_BUILTIN" griffin/griffin.c
+check_gates "griffin: music + external DSP" \
+   "$UIDEFS $GRIFFIN_MUSIC -DHAVE_DSP_FILTER" griffin/griffin.c
+check_gates "griffin: music, no DSP" \
+   "$UIDEFS $GRIFFIN_MUSIC" griffin/griffin.c
 # The SMB show-settings row read a HAVE_MENU-only default under
 # HAVE_SMBCLIENT alone; with the built-in client on by default that
 # broke every --disable-menu build. configuration.c with SMB and no
@@ -1239,6 +1251,17 @@ check "runahead: HAVE_DYLIB only"  "$RADEFS -DHAVE_DYLIB"               runahead
 check "runahead: HAVE_DYNAMIC"     "$RADEFS -DHAVE_DYNAMIC"             runahead.c
 check "runahead: both"             "$RADEFS -DHAVE_DYNAMIC -DHAVE_DYLIB" runahead.c
 
+echo "== core_instance: with and without run-ahead's shadow, and DEBUG =="
+# The slot tables hold one function a slot: two with a shadow, one
+# without; the probe compiles only under DEBUG.
+for ci_dbg in "" -DDEBUG; do
+   check "core_instance: shadow${ci_dbg:+, DEBUG}" \
+      "-DHAVE_RUNAHEAD -DHAVE_DYNAMIC $ci_dbg" core_instance.c led/led_driver.c
+   check "core_instance: no shadow${ci_dbg:+, DEBUG}" \
+      "-DHAVE_RUNAHEAD $ci_dbg" core_instance.c led/led_driver.c
+done
+check "core_instance: static" "" core_instance.c led/led_driver.c
+
 # The Metal driver, as Objective-C against stand-ins for the parts of the
 # macOS SDK it uses (tools/platform_stubs/metal). No runner here has the
 # SDK, so the Apple jobs used to be the first to compile it. A selector
@@ -1247,7 +1270,8 @@ check "runahead: both"             "$RADEFS -DHAVE_DYNAMIC -DHAVE_DYLIB" runahea
 # calls into gfx_display (the glow prepass), which no other set compiles.
 if command -v clang > /dev/null 2>&1; then
    for metal_features in "" "-DHAVE_RMP4 -DHAVE_THREADS" "-DHAVE_RWEBM -DHAVE_THREADS" \
-         "-DHAVE_SHADERPIPELINE"; do
+         "-DHAVE_SHADERPIPELINE" "-DHAVE_SLANG -DHAVE_RSLC" \
+         "-DHAVE_SLANG -DHAVE_RSLC -UHAVE_THREADS"; do
    for metal_ownership in "" "-fobjc-arc"; do
    if ! out=$(clang -x objective-c -fobjc-runtime=macosx-10.13 -fblocks $metal_ownership \
          -fsyntax-only -Wall -Wno-unused-function -Werror=objc-method-access \

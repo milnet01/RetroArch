@@ -6291,6 +6291,12 @@ MSG_HASH(MENU_ENUM_LABEL_VALUE_##T, us) \
 MSG_HASH(MENU_ENUM_SUBLABEL_##T, sub)
 #define S_UINT_NS(f, T, n, d, sd, df, c, mn, mx, st, ob, ok, rp, us) \
 MSG_HASH(MENU_ENUM_LABEL_VALUE_##T, us)
+#define S_BOOL_EX(f, T, n, d, sd, df, c, ok, rp, sta, sel, lf, rt, ui, us, sub) \
+MSG_HASH(MENU_ENUM_LABEL_VALUE_##T, us) \
+MSG_HASH(MENU_ENUM_SUBLABEL_##T, sub)
+#define S_UINT_EX(f, T, n, d, sd, df, c, mn, mx, st, ob, ok, rp, sta, sel, lf, rt, ui, us, sub) \
+MSG_HASH(MENU_ENUM_LABEL_VALUE_##T, us) \
+MSG_HASH(MENU_ENUM_SUBLABEL_##T, sub)
 #define S_INT(f, T, n, d, sd, df, c, mn, mx, st, ob, ok, rp, us, sub) \
 MSG_HASH(MENU_ENUM_LABEL_VALUE_##T, us) \
 MSG_HASH(MENU_ENUM_SUBLABEL_##T, sub)
@@ -6307,6 +6313,8 @@ MSG_HASH(MENU_ENUM_LABEL_VALUE_##T, us)
 #undef S_UINT
 #undef S_UINT_AT_EX
 #undef S_UINT_NS
+#undef S_BOOL_EX
+#undef S_UINT_EX
 #undef S_INT
 #undef S_INT_NS
 #undef S_FLOAT
@@ -7393,7 +7401,7 @@ MSG_HASH(
    )
 MSG_HASH(
    MENU_ENUM_SUBLABEL_VIDEO_SWAPCHAIN_BIT_DEPTH,
-   "Bit depth of the final output surface when HDR is off. 10-bit removes banding introduced by shaders that darken the image heavily, such as CRT beam profiles and aperture grille masks. Falls back to 8-bit if the display or compositor does not offer it. Ignored while HDR is enabled, which selects its own format."
+   "Bit depth of the final output surface when HDR is off. 10-bit removes banding introduced by shaders that darken the image heavily, such as CRT beam profiles and aperture grille masks. Falls back to 8-bit if the display or compositor does not offer it. Ignored while HDR is enabled, which selects its own format. Screens on other displays that cannot show HDR still use it."
    )
 MSG_HASH(
    MENU_ENUM_LABEL_VALUE_VIDEO_SWAPCHAIN_BIT_DEPTH_AUTO,
@@ -7988,7 +7996,7 @@ MSG_HASH(
    )
 MSG_HASH(
    MENU_ENUM_SUBLABEL_VIDEO_WINDOWS_ENABLE_ANDROID,
-   "Let game screens and the menu use other displays. Off keeps everything in one window."
+   "Let game screens and the menu use other displays. Off keeps everything in one window. With HDR on, Android may leave a second screen dimmer; raise its brightness to match."
    )
 MSG_HASH(
    MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_SETTINGS,
@@ -25964,6 +25972,17 @@ MSG_HASH(
    "Cheat File (Append)"
    )
 
+/* Quick Menu > Cheats > Load Cheat File (Replace) and (Append) */
+
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_CHEAT_FILES_USER,
+   "User Cheats"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_CHEAT_FILES_DOWNLOADED,
+   "Downloaded Cheats"
+   )
+
 /* Quick Menu > Cheats > Cheat Details */
 
 MSG_HASH(
@@ -26099,7 +26118,7 @@ MSG_HASH(
    )
 MSG_HASH(
    MENU_ENUM_SUBLABEL_DISK_INDEX,
-   "Choose current disc from list of available images. Virtual disc tray can stay closed."
+   "Choose a disc from the available images. With the tray open, insert it after selecting. With Auto Insert Selected Disc disabled, eject the disc first."
    )
 MSG_HASH(
    MENU_ENUM_LABEL_VALUE_DISK_TRAY_EJECT,
@@ -26116,6 +26135,14 @@ MSG_HASH(
 MSG_HASH(
    MENU_ENUM_SUBLABEL_DISK_TRAY_INSERT,
    "Close virtual disc tray."
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_DISK_INSERT_PENDING,
+   "Resume to Insert Disc"
+   )
+MSG_HASH(
+   MENU_ENUM_SUBLABEL_DISK_INSERT_PENDING,
+   "Resume content to complete the automatic disc change."
    )
 MSG_HASH(
    MENU_ENUM_LABEL_VALUE_DISK_IMAGE_APPEND,
@@ -26299,6 +26326,14 @@ MSG_HASH(
 MSG_HASH(
    MENU_ENUM_LABEL_HELP_VIDEO_SHADER_SCALE_PASS,
    "Scale for this pass. The scale factor accumulates, i.e. 2x for first pass and 2x for second pass will give you a 4x total scale.\nIf there is a scale factor for last pass, the result is stretched to screen with the default filter, depending on Bilinear Filtering setting under Video settings.\nIf 'Default' is set, either 1x scale or stretch to fullscreen will be used depending if it's not the last pass or not."
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_VIDEO_SHADER_SIMULATED_RES_PASS,
+   "Use Simulated Res"
+   )
+MSG_HASH(
+   MENU_ENUM_SUBLABEL_VIDEO_SHADER_SIMULATED_RES_PASS,
+   "Use the configured simulated input resolution for this pass's SourceSize."
    )
 
 MSG_HASH(
@@ -31218,6 +31253,10 @@ MSG_HASH(
    "Evergarden"
    )
 MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_OZONE_COLOR_THEME_OMARCHY,
+   "Omarchy"
+   )
+MSG_HASH(
    MENU_ENUM_LABEL_VALUE_OZONE_COLOR_THEME_SOLARIZED_DARK,
    "Solarized Dark"
    )
@@ -31835,6 +31874,22 @@ MSG_HASH(
    "Log"
    )
 MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_SHORTCUTS,
+   "Shortcuts"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_SHORTCUTS_REMOVE,
+   "Remove from Shortcuts"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_SHORTCUTS_ADD,
+   "Add to Shortcuts"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_SHORTCUTS_PIN,
+   "Pin to Shortcuts"
+   )
+MSG_HASH(
    MENU_ENUM_LABEL_VALUE_QT_ITEMS_COUNT,
    "%1 items"
    )
@@ -32173,6 +32228,146 @@ MSG_HASH(
 MSG_HASH(
    MENU_ENUM_LABEL_VALUE_QT_RESET_ALL,
    "Reset All"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_UPDATER_DOWNLOAD,
+   "Download"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_UPDATER_DATE,
+   "Date"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_UPDATER_CORES,
+   "Cores"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_UPDATER_FILE_NAME,
+   "File Name"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_UPDATER_NO_ENTRIES,
+   "No entries available."
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_UPDATER_NO_FILES,
+   "No files available."
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_UPDATER_DOWNLOADED,
+   "Downloaded: %1"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_UPDATER_DOWNLOAD_FAILED,
+   "Download failed: %1"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_UPDATER_CORE_LIST_INIT_FAILED,
+   "Failed to initialise the core list."
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_UPDATER_CORE_LIST_START_FAILED,
+   "Failed to start the core list download."
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_UPDATER_CORE_LIST_FAILED,
+   "The core list could not be retrieved."
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_UPDATER_CONTENT_LIST_FAILED,
+   "Failed to request the content list."
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_UPDATER_SYSTEM_FILES_LIST_FAILED,
+   "Failed to request the system files list."
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_UPDATER_DOWNLOAD_START_FAILED,
+   "Failed to start the download."
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_UPDATER_NO_BUILDBOT_URL,
+   "The buildbot assets URL is not configured."
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_DELETE_BACKUP_CONFIRM,
+   "Are you sure you want to delete this backup?\n\n%1"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_DELETE_FILE_CONFIRM,
+   "Are you sure you want to delete this file?\n\n%1"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_DELETE_FOLDER_CONFIRM,
+   "Are you sure you want to delete this folder and all of its contents?\n\n%1"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_DELETE_FILE_FAILED,
+   "Failed to delete file:\n%1"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_DELETE_FOLDER_FAILED,
+   "Failed to delete folder:\n%1"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_DELETE_BACKUP_DONE,
+   "Backup deleted successfully."
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_DELETE_FILE_DONE,
+   "File deleted successfully."
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_DELETE_FOLDER_DONE,
+   "Folder deleted successfully."
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_FILE_SIZE,
+   "Size"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_FILE_TYPE,
+   "Type"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_FILE_DATE_MODIFIED,
+   "Date Modified"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_FILE_PATH,
+   "Path"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_WHATS_THIS,
+   "What's This?"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_BIND_DEFAULT,
+   "Default"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_CONTROLS_ANALOG,
+   "Analog"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_CONTROLS_DETECT,
+   "Press a controller button"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_CONTROLS_DETECT_TIP,
+   "Click, then press the controller button that gives this input."
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_CONTROLS_NO_MAPPING,
+   "No inputs to map for this device type."
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_CONTROLS_DEVICE_ON_PORT,
+   "%s on port %u"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_QT_CONTROLS_NO_DEVICE_ON_PORT,
+   "No controller on port %u"
    )
 
 /* Unsorted */
@@ -34641,6 +34836,10 @@ MSG_HASH(
 MSG_HASH(
    MSG_DISK_CLOSED,
    "Closed virtual disc tray."
+   )
+MSG_HASH(
+   MSG_DISK_EJECT_BEFORE_SELECTING,
+   "Eject the disc before selecting another one."
    )
 MSG_HASH(
    MSG_VIRTUAL_DISK_TRAY_CLOSE,

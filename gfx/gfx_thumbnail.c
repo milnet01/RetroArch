@@ -42,7 +42,12 @@
 
 #include "gfx_surface.h"
 #include "gfx_instrument.h"
+#if defined(HAVE_MENU) && defined(HAVE_AUDIOMIXER)
+#include "gfx_music_player.h"
+#include "gfx_music_visualizer.h"
+#endif
 #include "gfx_thumbnail.h"
+#include "gfx_thumbnail_results.h"
 #include "../frontend/frontend_driver.h"
 
 #if (defined(HAVE_RWEBM) || defined(HAVE_RMP4)) && \
@@ -542,11 +547,13 @@ void gfx_thumbnail_anim_worker_deinit(void)
 static void gfx_thumbnail_anim_retired_release(void *user,
       gfx_surface_t *surface, unsigned slot)
 {
-   (void)user;
-   (void)slot;
+   gfx_thumbnail_anim_lifetime_t *life = (gfx_thumbnail_anim_lifetime_t*)user;
+   if (life && life->player)
+      video_player_slot_released(life->player->vp, slot);
    if (surface->imported && surface->dropped && surface->import.abandon)
       surface->import.abandon(surface->import.owner, surface->import.done,
             surface->import.done_value);
+   gfx_thumbnail_anim_reap();
 }
 
 static void gfx_thumbnail_anim_close(gfx_thumbnail_t *thumbnail)
@@ -573,7 +580,7 @@ static void gfx_thumbnail_anim_close(gfx_thumbnail_t *thumbnail)
          if (surface)
          {
             surface->release = gfx_thumbnail_anim_retired_release;
-            surface->user = NULL;
+            surface->user = life;
          }
          thumbnail->anim_surface = NULL;
          thumbnail->texture = 0;
@@ -727,7 +734,7 @@ static bool gfx_thumbnail_anim_install(gfx_thumbnail_t *thumbnail,
       /* frames decoded on the GPU where the stream and driver can */
       if (!(thumbnail->anim_player = gfx_surface_player_new(stream, type,
             loop_count, &thumbnail->anim_surface, &cb,
-            GFX_SURFACE_PLAYER_GPU)))
+            GFX_SURFACE_PLAYER_GPU | GFX_SURFACE_PLAYER_HOLD_CANVAS)))
       {
          gfx_thumbnail_anim_close(thumbnail);
          return false;
@@ -1098,13 +1105,13 @@ static gfx_surface_t *gfx_thumbnail_anim_surface(void *user,
    return s;
 }
 
-/* 2 ms of this vsync and no more: the frame guard for the adopted
- * read inside gfx_thumbnail_animate. */
+/* The frame guard for the adopted read inside gfx_thumbnail_animate:
+ * while its bound has time left. */
 static bool gfx_thumb_frame_budget(void *ud, size_t avail, size_t len)
 {
    (void)avail;
    (void)len;
-   return cpu_features_get_time_usec() - *(int64_t*)ud < 2000;
+   return cpu_features_bound_left((const cpu_features_bound_t*)ud) > 0;
 }
 
 /* 64-bit FNV-1a; never 0 for a non-empty path, so 0 means "none". */
@@ -1173,6 +1180,10 @@ bool gfx_thumbnail_set_paused(gfx_thumbnail_t *thumbnail, bool paused,
       retro_time_t current_time)
 {
    gfx_surface_player_t *player;
+#if defined(HAVE_MENU) && defined(HAVE_AUDIOMIXER)
+   if (thumbnail && thumbnail->music_player)
+      return gfx_music_player_pause((gfx_music_player_t*)thumbnail->music_player, paused);
+#endif
    if (!thumbnail || !(thumbnail->flags & GFX_THUMB_FLAG_ANIM_ACTIVE)
          || !(player = (gfx_surface_player_t*)thumbnail->anim_player))
       return false;
@@ -1188,6 +1199,10 @@ bool gfx_thumbnail_get_playback_state(gfx_thumbnail_t *thumbnail,
 {
    gfx_anim_preview_t *session = NULL;
    gfx_surface_player_t *player = NULL;
+#if defined(HAVE_MENU) && defined(HAVE_AUDIOMIXER)
+   if (thumbnail && thumbnail->music_player)
+      return gfx_music_player_state((gfx_music_player_t*)thumbnail->music_player, state);
+#endif
    if (thumbnail && (thumbnail->flags & GFX_THUMB_FLAG_ANIM_ACTIVE))
    {
       session = (gfx_anim_preview_t*)thumbnail->anim_sess;
@@ -1268,6 +1283,14 @@ void gfx_thumbnail_animate(gfx_thumbnail_t *thumbnail,
    enum image_type_enum type;
 
    gfx_thumbnail_anim_reap();
+#if defined(HAVE_MENU) && defined(HAVE_AUDIOMIXER)
+   gfx_music_player_reap();
+   if (thumbnail && thumbnail->music_player)
+   {
+      gfx_music_player_poll((gfx_music_player_t*)thumbnail->music_player, thumbnail);
+      return;
+   }
+#endif
    if (   !thumbnail
        || !(thumbnail->flags & GFX_THUMB_FLAG_ANIM_ACTIVE)
        || (thumbnail->flags & GFX_THUMB_FLAG_MEDIA_ENDED)
@@ -1306,10 +1329,12 @@ void gfx_thumbnail_animate(gfx_thumbnail_t *thumbnail,
        * time budget per vsync, holding the static frame meanwhile.
        * Playback and the audio decode only start on a complete
        * buffer, so the decoders never see the partial-read wall.  The
-       * 2 ms cap is handed to the fill, so it lands between the fill's
-       * own reads rather than after a whole chunk. */
+       * fill gets 2 ms on marks, checked between its own reads rather
+       * than after a whole chunk. */
+      cpu_features_bound_t budget;
+      cpu_features_bound_begin(&budget, 2000);
       data_transfer_iterate_while(thumbnail->anim_dt, 0,
-            gfx_thumb_frame_budget, &now);
+            gfx_thumb_frame_budget, &budget);
       if (data_transfer_failed(thumbnail->anim_dt))
       {
          /* A read that ended short of the file (I/O error, the file
@@ -2001,6 +2026,21 @@ end:
  *   set to MUI_THUMBNAIL_STATUS_PENDING
  * 'thumbnail' will be populated with texture info/metadata
  * once the image load is complete */
+#if defined(HAVE_MENU) && defined(HAVE_AUDIOMIXER)
+bool gfx_thumbnail_request_music_file(const char *path, gfx_thumbnail_t *thumbnail)
+{
+   gfx_music_player_t *player;
+   if (!thumbnail || !(player = gfx_music_player_new(path))) return false;
+   gfx_thumbnail_reset(thumbnail);
+   thumbnail->music_player = player;
+   thumbnail->file_hash = gfx_thumbnail_file_hash(path);
+   thumbnail->dims = VIDEO_SCALE_PACK(GFX_MUSIC_VISUALIZER_WIDTH, GFX_MUSIC_VISUALIZER_HEIGHT);
+   GFX_THUMB_STATUS_STORE(&thumbnail->status, GFX_THUMBNAIL_STATUS_PENDING);
+   gfx_music_player_poll(player, thumbnail);
+   return true;
+}
+#endif
+
 void gfx_thumbnail_request_file(
       const char *file_path, gfx_thumbnail_t *thumbnail,
       unsigned gfx_thumbnail_upscale_threshold)
@@ -2102,6 +2142,14 @@ void gfx_thumbnail_reset(gfx_thumbnail_t *thumbnail)
 {
    if (!thumbnail)
       return;
+
+#if defined(HAVE_MENU) && defined(HAVE_AUDIOMIXER)
+   if (thumbnail->music_player)
+   {
+      gfx_music_player_close((gfx_music_player_t*)thumbnail->music_player);
+      thumbnail->music_player = NULL;
+   }
+#endif
 
    /* A live source ends with its thumbnail. */
    if (thumbnail == gfx_thumb_live)
@@ -2960,6 +3008,7 @@ void gfx_thumbnail_path_reset(gfx_thumbnail_path_data_t *path_data)
    if (!path_data)
       return;
 
+   path_data->playlist_use_filename = false;
    path_data->system_len           = 0;
    path_data->system[0]            = '\0';
    path_data->content_path[0]      = '\0';
@@ -3174,6 +3223,7 @@ bool gfx_thumbnail_set_content(gfx_thumbnail_path_data_t *path_data, const char 
    path_data->playlist_right_mode  = PLAYLIST_THUMBNAIL_MODE_DEFAULT;
    path_data->playlist_left_mode   = PLAYLIST_THUMBNAIL_MODE_DEFAULT;
    path_data->playlist_index       = 0;
+   path_data->playlist_use_filename = false;
 
    if (!label || !*label)
       return false;
@@ -3225,6 +3275,7 @@ bool gfx_thumbnail_set_content_image(
    path_data->playlist_right_mode  = PLAYLIST_THUMBNAIL_MODE_DEFAULT;
    path_data->playlist_left_mode   = PLAYLIST_THUMBNAIL_MODE_DEFAULT;
    path_data->playlist_index       = 0;
+   path_data->playlist_use_filename = false;
 
    if ((!img_dir || !*img_dir) || (!img_name || !*img_name))
       return false;
@@ -3233,6 +3284,9 @@ bool gfx_thumbnail_set_content_image(
     * pipeline decodes like an animated WebP), can serve as their own
     * thumbnail */
    if (   (path_is_media_type(img_name) != RARCH_CONTENT_IMAGE)
+#if defined(HAVE_MENU) && defined(HAVE_AUDIOMIXER)
+       && (path_is_media_type(img_name) != RARCH_CONTENT_MUSIC)
+#endif
        && (image_texture_get_type(img_name) != IMAGE_TYPE_WEBM)
        && (image_texture_get_type(img_name) != IMAGE_TYPE_MP4))
       return false;
@@ -3260,6 +3314,14 @@ bool gfx_thumbnail_set_content_image(
     * but not actually used...) */
    strlcpy_lit(path_data->content_db_name,
          "_images_", sizeof(path_data->content_db_name));
+
+#if defined(HAVE_MENU) && defined(HAVE_AUDIOMIXER)
+   if (path_is_media_type(img_name) == RARCH_CONTENT_MUSIC)
+   {
+      strlcpy_lit(path_data->content_core_name, "musicplayer", sizeof(path_data->content_core_name));
+      strlcpy_lit(path_data->content_db_name, "_music_", sizeof(path_data->content_db_name));
+   }
+#endif
 
    /* Redundant error check */
    return *path_data->content_path;
@@ -3302,6 +3364,7 @@ bool gfx_thumbnail_set_content_playlist(
    path_data->playlist_right_mode     = PLAYLIST_THUMBNAIL_MODE_DEFAULT;
    path_data->playlist_left_mode      = PLAYLIST_THUMBNAIL_MODE_DEFAULT;
    path_data->playlist_index          = 0;
+   path_data->playlist_use_filename   = false;
 
    if (!playlist)
       return false;
@@ -3315,6 +3378,8 @@ bool gfx_thumbnail_set_content_playlist(
    if (!entry)
       return false;
 
+   path_data->playlist_use_filename =
+         playlist_thumbnail_match_with_filename(playlist);
    content_path  = entry->path;
    content_label = entry->label;
    core_name     = entry->core_name;
@@ -3377,32 +3442,8 @@ bool gfx_thumbnail_set_content_playlist(
    if (!db_name || !*db_name)
       playlist_get_db_name(playlist, idx, &db_name);
    if (db_name && *db_name)
-   {
-      /* Hack: There is only one MAME thumbnail repo,
-       * so filter any input starting with 'MAME...' */
-      if (strncmp(db_name, "MAME", 4) == 0)
-      {
-         path_data->content_db_name[0] = path_data->content_db_name[2] = 'M';
-         path_data->content_db_name[1] = 'A';
-         path_data->content_db_name[3] = 'E';
-         path_data->content_db_name[4] = '\0';
-      }
-      else
-      {
-         char tmp_buf[NAME_MAX_LENGTH];
-         const char *pos      = strchr(db_name, '|');
-         /* If db_name comes from core info, and there are multiple
-          * databases mentioned separated by |, use only first one */
-         if (pos && (size_t) (pos - db_name) + 1 < sizeof(tmp_buf))
-            strlcpy(tmp_buf, db_name, (size_t)(pos - db_name) + 1);
-         else
-            strlcpy(tmp_buf, db_name, sizeof(tmp_buf));
-
-         fill_pathname(path_data->content_db_name,
-               tmp_buf, "",
-               sizeof(path_data->content_db_name));
-      }
-   }
+      gfx_thumbnail_system_name(path_data->content_db_name,
+            sizeof(path_data->content_db_name), db_name);
 
    /* Playlist entry is valid -> it is now 'safe' to
     * extract any remaining playlist metadata
@@ -3429,7 +3470,11 @@ void gfx_thumbnail_dir_config_capture(gfx_thumbnail_dir_config_t *cfg)
    settings_t *settings        = config_get_ptr();
    strlcpy(cfg->dir_thumbnails, settings->paths.directory_thumbnails,
          sizeof(cfg->dir_thumbnails));
+   cfg->playlist_use_filename  = settings->bools.playlist_use_filename;
    cfg->playlist_allow_non_png = settings->bools.playlist_allow_non_png;
+   cfg->playlist_thumbnail_other_regions =
+         settings->bools.playlist_thumbnail_other_regions;
+   cfg->use_results            = false;
    cfg->gfx_thumbnails         = settings->uints.gfx_thumbnails;
    cfg->menu_left_thumbnails   = settings->uints.menu_left_thumbnails;
    cfg->menu_icon_thumbnails   = settings->uints.menu_icon_thumbnails;
@@ -3441,6 +3486,7 @@ bool gfx_thumbnail_update_path(
 {
    gfx_thumbnail_dir_config_t cfg;
    gfx_thumbnail_dir_config_capture(&cfg);
+   cfg.use_results = true;
    return gfx_thumbnail_update_path_cfg(path_data, thumbnail_id, &cfg);
 }
 
@@ -3457,23 +3503,6 @@ bool gfx_thumbnail_update_path_cfg(
    unsigned gfx_thumbnails       = cfg->gfx_thumbnails;
    unsigned menu_left_thumbnails = cfg->menu_left_thumbnails;
    unsigned menu_icon_thumbnails = cfg->menu_icon_thumbnails;
-   /* Thumbnail extension order. The default (i.e. png) is always the first. */
-   const char* const SUPPORTED_THUMBNAIL_EXTENSIONS[] = { ".png", ".jpg", ".jpeg", ".bmp", ".tga",
-#ifdef HAVE_RWEBP
-         ".webp",
-#endif
-#ifdef HAVE_RWEBM
-         ".webm",
-         ".mkv",
-#endif
-#ifdef HAVE_RMP4
-         ".mp4",
-#endif
-         0 };
-   /* Entries before the terminating null */
-#define MAX_SUPPORTED_THUMBNAIL_EXTENSIONS \
-   ((int)(sizeof(SUPPORTED_THUMBNAIL_EXTENSIONS) / \
-          sizeof(SUPPORTED_THUMBNAIL_EXTENSIONS[0])) - 1)
 
    if (!path_data)
       return false;
@@ -3600,13 +3629,13 @@ bool gfx_thumbnail_update_path_cfg(
 
          if (playlist_allow_non_png && thumbnail_path && *thumbnail_path)
          {
-            for (i = 1; i < MAX_SUPPORTED_THUMBNAIL_EXTENSIONS && !thumbnail_found; i++)
+            for (i = 1; gfx_thumbnail_image_exts[i] && !thumbnail_found; i++)
             {
                if (!path_get_extension_mutable(thumbnail_path))
                   continue;
 
                strlcpy(path_get_extension_mutable(thumbnail_path),
-                     SUPPORTED_THUMBNAIL_EXTENSIONS[i], 6);
+                     gfx_thumbnail_image_exts[i], 6);
                thumbnail_found = path_is_valid(thumbnail_path);
             }
          }
@@ -3623,39 +3652,65 @@ bool gfx_thumbnail_update_path_cfg(
 
          if (playlist_allow_non_png && thumbnail_path && *thumbnail_path)
          {
-            for (i = 1; i < MAX_SUPPORTED_THUMBNAIL_EXTENSIONS && !thumbnail_found; i++)
+            for (i = 1; gfx_thumbnail_image_exts[i] && !thumbnail_found; i++)
             {
                if (!path_get_extension_mutable(thumbnail_path))
                   continue;
 
                strlcpy(path_get_extension_mutable(thumbnail_path),
-                     SUPPORTED_THUMBNAIL_EXTENSIONS[i], 6);
+                     gfx_thumbnail_image_exts[i], 6);
                thumbnail_found = path_is_valid(thumbnail_path);
             }
          }
       }
 
-      /* >> Add content image - third try with shortened name (title only) */
-      if (!thumbnail_found && *path_data->content_img_short)
+      /* Explicit filename matching also accepts a title-only local image. */
+      if (!thumbnail_found && (cfg->playlist_use_filename
+               || path_data->playlist_use_filename))
       {
-         thumbnail_path[0] = '\0';
-         fill_pathname_join_special(thumbnail_path, tmp_buf,
-               path_data->content_img_short, PATH_MAX_LENGTH * sizeof(char));
-         thumbnail_found = path_is_valid(thumbnail_path);
-
-         if (playlist_allow_non_png && thumbnail_path && *thumbnail_path)
+         const char *filename = *path_data->content_img_full
+            ? path_data->content_img_full : path_data->content_img;
+         const char *bracket = strstr(filename, " (");
+         if (bracket && bracket != filename)
          {
-            for (i = 1; i < MAX_SUPPORTED_THUMBNAIL_EXTENSIONS && !thumbnail_found; i++)
+            size_t title_len = bracket - filename;
+            size_t dir_len = fill_pathname_join_special(thumbnail_path,
+                  tmp_buf, "", PATH_MAX_LENGTH);
+            if (dir_len < PATH_MAX_LENGTH
+                  && title_len + sizeof(".png") <= PATH_MAX_LENGTH - dir_len)
             {
-               if (!path_get_extension_mutable(thumbnail_path))
-                  continue;
-
-               strlcpy(path_get_extension_mutable(thumbnail_path),
-                     SUPPORTED_THUMBNAIL_EXTENSIONS[i], 6);
+               memcpy(thumbnail_path + dir_len, filename, title_len);
+               memcpy(thumbnail_path + dir_len + title_len, ".png", sizeof(".png"));
                thumbnail_found = path_is_valid(thumbnail_path);
+               if (playlist_allow_non_png)
+                  for (i = 1; gfx_thumbnail_image_exts[i] && !thumbnail_found; i++)
+                  {
+                     char *extension = thumbnail_path + dir_len + title_len;
+                     size_t capacity = PATH_MAX_LENGTH - (extension - thumbnail_path);
+                     if (strlen(gfx_thumbnail_image_exts[i]) >= capacity)
+                        continue;
+                     strlcpy(extension, gfx_thumbnail_image_exts[i], capacity);
+                     thumbnail_found = path_is_valid(thumbnail_path);
+                  }
             }
+            else
+               thumbnail_path[0] = '\0';
          }
       }
+
+      /* >> Then the match the thumbnail task stored for this entry */
+      if (!thumbnail_found && cfg->use_results)
+      {
+         const char *match = gfx_thumbnail_results_lookup(
+               path_data->content_path, path_data->content_label,
+               system_name, gfx_thumbnail_result_type_of(type),
+               playlist_allow_non_png);
+         if (match && gfx_thumbnail_name_allowed(match,
+                  playlist_allow_non_png))
+            fill_pathname_join_special(thumbnail_path, tmp_buf,
+                  match, PATH_MAX_LENGTH * sizeof(char));
+      }
+
       /* This logic is valid for locally stored thumbnails. For optional downloads,
        * gfx_thumbnail_get_img_name() is used */
    }

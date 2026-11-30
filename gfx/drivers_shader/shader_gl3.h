@@ -30,6 +30,7 @@
 RETRO_BEGIN_DECLS
 
 typedef struct gl3_filter_chain gl3_filter_chain_t;
+struct gfx_media_history;
 
 struct gl3_filter_chain_texture
 {
@@ -115,6 +116,21 @@ void gl3_filter_chain_set_source_hdr(
 void gl3_filter_chain_set_input_texture(
       gl3_filter_chain_t *chain,
       const struct gl3_filter_chain_texture *texture);
+
+/* Producer state is borrowed through end_frame. Reset its copies after
+ * accepted uploads; NULL keeps the ordinary copy path. */
+void gl3_filter_chain_set_input_texture_history(
+      gl3_filter_chain_t *chain,
+      const struct gl3_filter_chain_texture *texture,
+      struct gfx_media_history *history);
+
+/* Opt in only for managed, single-level viewer textures. Preserve before
+ * mutation; retire transfers deletion when history still holds the name. */
+void gl3_filter_chain_set_history_borrow(gl3_filter_chain_t *chain, bool enabled);
+bool gl3_filter_chain_preserve_history(gl3_filter_chain_t *chain, unsigned image);
+void gl3_filter_chain_source_sampler(gl3_filter_chain_t *chain, GLint filter[4]);
+bool gl3_filter_chain_history_references(gl3_filter_chain_t *chain, unsigned image);
+bool gl3_filter_chain_retire_history(gl3_filter_chain_t *chain, unsigned image);
 
 /* Whether the chain reads a frame where it lies in a larger texture,
  * rather than copying it out. */

@@ -32,8 +32,14 @@ on:
       - 'samples/menu/mouse_click/**'
       - 'samples/menu/menu_icon_ownership/**'
       - 'samples/menu/ozone_sublabel_scroll/**'
+      - 'samples/menu/ozone_omarchy_theme/**'
       - 'gfx/gfx_display.c'
       - 'runloop.c'
+      - 'runloop.h'
+      - 'retroarch.c'
+      - 'runtime_file.c'
+      - 'tasks/task_save.c'
+      - 'samples/tasks/content_load/**'
       - 'samples/menu/network_settings/**'
       - 'samples/menu/playlists_scan/**'
       - 'samples/menu/settings_display/**'
@@ -84,8 +90,14 @@ on:
       - 'samples/menu/mouse_click/**'
       - 'samples/menu/menu_icon_ownership/**'
       - 'samples/menu/ozone_sublabel_scroll/**'
+      - 'samples/menu/ozone_omarchy_theme/**'
       - 'gfx/gfx_display.c'
       - 'runloop.c'
+      - 'runloop.h'
+      - 'retroarch.c'
+      - 'runtime_file.c'
+      - 'tasks/task_save.c'
+      - 'samples/tasks/content_load/**'
       - 'samples/menu/network_settings/**'
       - 'samples/menu/playlists_scan/**'
       - 'samples/menu/settings_display/**'
@@ -376,6 +388,18 @@ jobs:
           ./samples/menu/ozone_sublabel_scroll/ozone_sublabel_scroll_test
           make -C samples/menu/ozone_sublabel_scroll clean
 
+      - name: Build and run ozone_omarchy_theme_test
+        shell: bash
+        run: |
+          set -eu
+          # The Omarchy theme reads its colours from a file at startup,
+          # when the menu opens and when the theme is chosen, never
+          # from the frame, and a key left out keeps its default.
+          # Shares the non-Qt build made above.
+          samples/menu/ozone_omarchy_theme/build.sh
+          ./samples/menu/ozone_omarchy_theme/ozone_omarchy_theme_test
+          make -C samples/menu/ozone_omarchy_theme clean
+
       - name: Build and run menu_mouse_click_test
         shell: bash
         run: |
@@ -540,6 +564,12 @@ jobs:
           # a save state from the frame loop.
           samples/tasks/content_load/build.sh
           ./samples/tasks/content_load/content_load_test
+          for lane in suspend suspend-aggregate playlist close-core close-main; do
+            HARNESS_STATE_REVIEW=$lane ./samples/tasks/content_load/content_load_test
+          done
+          for lane in close-core close-main; do
+            HARNESS_STATE_REVIEW=$lane HARNESS_REVIEW_THREADED=1 ./samples/tasks/content_load/content_load_test
+          done
           make -C samples/tasks/content_load clean
 
       - name: Build and run video_filter_menu_test

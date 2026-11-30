@@ -750,6 +750,14 @@ MSG_HASH(
    "deferred_video_list"
    )
 MSG_HASH(
+   MENU_ENUM_LABEL_DEFERRED_CHEAT_FILE_LOAD_LIST,
+   "deferred_cheat_file_load_list"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_DEFERRED_CHEAT_FILE_LOAD_APPEND_LIST,
+   "deferred_cheat_file_load_append_list"
+   )
+MSG_HASH(
    MENU_ENUM_LABEL_DEFERRED_EXPLORE_LIST,
    "deferred_explore_list"
    )
@@ -1184,6 +1192,10 @@ MSG_HASH(
    "deferred_video_output_settings_list"
    )
 MSG_HASH(
+   MENU_ENUM_LABEL_DEFERRED_VIDEO_THREADING_SETTINGS_LIST,
+   "deferred_video_threading_settings_list"
+   )
+MSG_HASH(
    MENU_ENUM_LABEL_DEFERRED_VIDEO_SCALING_SETTINGS_LIST,
    "deferred_video_scaling_settings_list"
    )
@@ -1282,6 +1294,10 @@ MSG_HASH(
 MSG_HASH(
    MENU_ENUM_LABEL_DISK_TRAY_INSERT,
    "disk_tray_insert"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_DISK_INSERT_PENDING,
+   "disk_insert_pending"
    )
 MSG_HASH(
    MENU_ENUM_LABEL_DISK_IMAGE_APPEND,
@@ -3011,6 +3027,10 @@ MSG_HASH(
    "video_shader_scale_pass"
    )
 MSG_HASH(
+   MENU_ENUM_LABEL_VIDEO_SHADER_SIMULATED_RES_PASS,
+   "video_shader_simulated_res_pass"
+   )
+MSG_HASH(
    MENU_ENUM_LABEL_VIDEO_SHARED_CONTEXT,
    "video_shared_context"
    )
@@ -3833,6 +3853,10 @@ MSG_HASH(
 MSG_HASH(
    MENU_ENUM_LABEL_DEFERRED_AUDIO_OUTPUT_SETTINGS_LIST,
    "deferred_audio_output_settings_list"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_DEFERRED_AUDIO_THREADING_SETTINGS_LIST,
+   "deferred_audio_threading_settings_list"
    )
 MSG_HASH(
    MENU_ENUM_LABEL_DEFERRED_AUDIO_SYNCHRONIZATION_SETTINGS_LIST,

@@ -45,6 +45,7 @@
 #include <streams/image_texture_file.h>
 #include <formats/image_yuv_blit.h>
 #include "../common/video_import_color.h"
+#include "../common/media_history.h"
 
 #include <dxgi.h>
 
@@ -81,6 +82,7 @@
 #include "../common/d3d11_deferred_proxy.h"
 #include "../common/d3d11_hw_interface.h"
 #include "../common/d3d11_turns.h"
+#include "../video_thread_hw_fence.h"
 /* slang_process.h is self-contained - it only defines types and
  * constants used by pass state.  The actual slang_process() call
  * sites remain guarded with HAVE_SLANG and a compiler that prints
@@ -319,6 +321,10 @@ typedef struct
    size_t                 upload_size;
    d3d11_texture_lend_t   *lend;
    unsigned               lend_bpp;
+   gfx_media_history_t    media_history;
+   D3D11ShaderResourceView *media_versions;
+   unsigned               media_version_count;
+   bool                   media_borrowable;
    D3D11_TEXTURE2D_DESC    desc;
    D3D11RenderTargetView   rt_view;
    D3D11ShaderResourceView view;
@@ -335,6 +341,7 @@ typedef struct d3d11_planar
    D3D11Texture2D           plane[3];
    D3D11ShaderResourceView  plane_view[3];
    D3D11UnorderedAccessView uav;
+   D3D11UnorderedAccessView media_uavs[GFX_MAX_FRAME_HISTORY + 2];
 #ifdef D3D11_FRAME_IMPORT
    /* An imported texture's: what it opened of its producer's */
    struct d3d11_import     *import;
@@ -386,6 +393,9 @@ typedef struct d3d11_shader_t
 typedef struct d3d11_pass
 {
    d3d11_shader_t             shader;
+   d3d11_shader_t             viewer_shader;
+   pass_semantics_t           viewer_semantics;
+   float                      viewer_colour_rows[12];
    D3D11Buffer                buffers[SLANG_CBUFFER_MAX];
    d3d11_texture_t            rt;
    d3d11_texture_t            feedback;
@@ -439,6 +449,10 @@ typedef struct d3d11_chain
    unsigned             rt_frame_dims;
    unsigned             rt_vp_dims;
    bool                 history_made;
+   gfx_media_history_t *media_history;
+   d3d11_texture_t      *media_owner;
+   bool                 history_borrowed;
+   uintptr_t            media_source;
    D3D11ShaderResourceView frame_view;
    d3d11_texture_t     *final;
    /* The format a view's history was made for, which the textures may
@@ -615,6 +629,7 @@ typedef struct
    struct d3d11_planar  *planar;
    D3D11ComputeShader    planar_cs;
    D3D11Buffer           planar_cb;
+   D3D11ComputeShader    planar_array_cs;
    retro_atomic_int_t    planar_failed;
 #ifdef D3D11_FRAME_IMPORT
    /* Set when frames on another device can be imported */
@@ -917,6 +932,12 @@ static D3D11DeviceContext    cached_context_d3d11;
 
 static INLINE void d3d11_release_texture(d3d11_texture_t* texture)
 {
+   unsigned version;
+   for (version = 0; version < texture->media_version_count; version++)
+      Release(texture->media_versions[version]);
+   free(texture->media_versions);
+   texture->media_versions = NULL;
+   texture->media_version_count = 0;
    if (texture->lend)
    {
       unsigned i;
@@ -1173,6 +1194,66 @@ static unsigned d3d11_format_bytes(DXGI_FORMAT format)
    return 0;
 }
 
+/* SRVs retain their resources independently of the producer's handle.
+ * History owns its SRV references; the producer reuses only versions the
+ * active viewer chain no longer names. Staging textures never rotate. */
+static bool d3d11_media_pool_begin(d3d11_texture_t *t)
+{
+   if (!t->media_borrowable || !t->view || t->desc.MipLevels != 1)
+      return false;
+   if (t->media_versions) return true;
+   t->media_versions = (D3D11ShaderResourceView*)calloc(
+         GFX_MAX_FRAME_HISTORY + 2, sizeof(*t->media_versions));
+   if (!t->media_versions) return false;
+   t->media_versions[0] = t->view;
+   t->view->lpVtbl->AddRef(t->view);
+   t->media_version_count = 1;
+   return true;
+}
+
+static D3D11ShaderResourceView d3d11_media_writable(d3d11_video_t *video,
+      d3d11_texture_t *t)
+{
+   d3d11_chain_t *c = video->media_shader_chain;
+   unsigned i, j, n;
+   d3d11_texture_t made;
+   if (!t->media_versions || !c || !c->history_borrowed) return t->view;
+   n = c->shader_preset->history_size + 1;
+   for (i = 0; i < t->media_version_count; i++)
+   {
+      for (j = 0; j < n; j++)
+         if (c->history[j].view == t->media_versions[i]) break;
+      if (j == n) return t->media_versions[i];
+   }
+   if (t->media_version_count == GFX_MAX_FRAME_HISTORY + 2) return NULL;
+   memset(&made, 0, sizeof(made));
+   made.desc = t->desc;
+   if (!d3d11_init_texture_ex(video->device, &made, false)
+         || !made.view || made.desc.Format != t->desc.Format)
+   {
+      d3d11_release_texture(&made);
+      return NULL;
+   }
+   /* Transfer the SRV to the pool; it keeps the resource alive. */
+   t->media_versions[t->media_version_count++] = made.view;
+   Release(made.handle);
+   Release(made.rt_view);
+   return made.view;
+}
+
+static void d3d11_media_publish(d3d11_texture_t *t,
+      D3D11ShaderResourceView view)
+{
+   D3D11Resource resource;
+   if (view == t->view) return;
+   view->lpVtbl->GetResource(view, &resource);
+   view->lpVtbl->AddRef(view);
+   Release(t->handle);
+   Release(t->view);
+   t->handle = (D3D11Texture2D)resource;
+   t->view = view;
+}
+
 static void d3d11_update_texture(
       D3D11DeviceContext ctx,
       unsigned           width,
@@ -1227,6 +1308,7 @@ static void d3d11_update_texture(
          data  = texture->upload_data;
          pitch = row_pitch;
       }
+      texture->media_history.copies = 0;
       ctx->lpVtbl->UpdateSubresource(ctx,
             (D3D11Resource)texture->handle, 0, &frame_box, data,
             pitch ? pitch : width * bytes, 0);
@@ -1243,6 +1325,7 @@ static void d3d11_update_texture(
          mapped_texture.pData);
 
    ctx->lpVtbl->Unmap(ctx, (D3D11Resource)texture->staging, 0);
+   texture->media_history.copies = 0;
    ctx->lpVtbl->CopySubresourceRegion(
          ctx, (D3D11Resource)texture->handle, 0, 0, 0, 0,
          (D3D11Resource)texture->staging, 0, &frame_box);
@@ -3556,6 +3639,13 @@ static void d3d11_update_viewport(d3d11_video_t *d3d11, bool force_full)
    d3d11->flags              &= ~D3D11_ST_FLAG_RESIZE_VIEWPORT;
 }
 
+static void d3d11_semantics_free(pass_semantics_t *sem)
+{
+   unsigned i;
+   free(sem->textures);
+   for (i = 0; i < SLANG_CBUFFER_MAX; i++) free(sem->cbuffers[i].uniforms);
+   memset(sem, 0, sizeof(*sem));
+}
 /* What @c holds let go, but for history[0], which the frame is
  * uploaded into without a chain; @c's preset too unless it is @shared
  * (another chain's, which a view's chain reads). */
@@ -3578,6 +3668,8 @@ static void d3d11_chain_free(d3d11_chain_t *c, bool shared)
       }
       free(c->pass[i].semantics.textures);
       d3d11_release_shader(&c->pass[i].shader);
+      d3d11_release_shader(&c->pass[i].viewer_shader);
+      d3d11_semantics_free(&c->pass[i].viewer_semantics);
       d3d11_release_texture(&c->pass[i].rt);
       d3d11_release_texture(&c->pass[i].feedback);
       for (j = 0; j < SLANG_CBUFFER_MAX; j++)
@@ -3625,6 +3717,9 @@ static void d3d11_free_shader_preset(d3d11_video_t* d3d11)
 typedef struct d3d11_deferred_pass
 {
    d3d11_shader_t    shader;
+   d3d11_shader_t    viewer_shader;
+   pass_semantics_t  viewer_semantics;
+   char *viewer_vs_src, *viewer_ps_src;
    pass_semantics_t  semantics;
    D3D11Buffer       buffers[SLANG_CBUFFER_MAX];
    /* The pass's HLSL and the name it is compiled under, handed from the
@@ -3650,6 +3745,7 @@ typedef struct d3d11_deferred_state
    /* read at begin: the step's thread reads no driver state */
    bool                      frame_rect;
    bool                      frame_smooth;
+   bool                      viewer_colour;
 } d3d11_deferred_state_t;
 
 #if defined(HAVE_SLANG) && (defined(HAVE_SPIRV_CROSS) || defined(HAVE_RSLC))
@@ -3746,6 +3842,9 @@ static bool d3d11_shader_load_begin(void *data,
    deferred->step_any_thread = d3d_compiler_load();
    ds->frame_rect            = (d3d11->flags & D3D11_ST_FLAG_HW_IFACE_ENABLE) != 0;
    ds->frame_smooth          = d3d11->chain.frame_rect.smooth;
+#if defined(HAVE_RSLC) && defined(HAVE_DXGI_HDR)
+   ds->viewer_colour = (d3d11->flags & D3D11_ST_FLAG_HDR_ENABLE) != 0;
+#endif
    deferred->driver_data     = ds;
    return true;
 #else
@@ -3756,6 +3855,28 @@ static bool d3d11_shader_load_begin(void *data,
 #if defined(HAVE_SLANG) && (defined(HAVE_SPIRV_CROSS) || defined(HAVE_RSLC))
 /* The last holder frees what the passes made: the load's, or a build
  * still running when the load ended. */
+
+static bool d3d11_process_viewer(struct video_shader *preset, unsigned i,
+      unsigned model, semantics_map_t *map, float *rows, pass_semantics_t *sem)
+{
+   map->viewer_colour = true;
+   map->uniforms[SLANG_SEMANTIC_VIEWER_COLOUR0] = rows;
+   map->uniforms[SLANG_SEMANTIC_VIEWER_COLOUR1] = rows + 4;
+   map->uniforms[SLANG_SEMANTIC_VIEWER_COLOUR2] = rows + 8;
+   return slang_process(preset, i, RARCH_SHADER_HLSL, model, map, sem);
+}
+
+static bool d3d11_compile_viewer(D3D11Device device, const char *vs,
+      const char *ps, const char *path, d3d11_shader_t *out,
+      d3d11_shader_t *original, enum d3d11_feature_level_hint hint)
+{
+   d3d11_init_shader(device, vs, 0, path, "main", NULL, NULL, NULL, 0, out, hint);
+   d3d11_init_shader(device, ps, 0, path, NULL, "main", NULL, NULL, 0, out, hint);
+   out->layout = original->layout;
+   if (out->layout) out->layout->lpVtbl->AddRef(out->layout);
+   return out->vs && out->ps && out->layout;
+}
+
 static void d3d11_deferred_state_unref(d3d11_deferred_state_t *ds)
 {
    unsigned i;
@@ -3767,6 +3888,10 @@ static void d3d11_deferred_state_unref(d3d11_deferred_state_t *ds)
    {
       unsigned j;
       d3d11_release_shader(&ds->passes[i].shader);
+      d3d11_release_shader(&ds->passes[i].viewer_shader);
+      d3d11_semantics_free(&ds->passes[i].viewer_semantics);
+      free(ds->passes[i].viewer_vs_src);
+      free(ds->passes[i].viewer_ps_src);
       free(ds->passes[i].semantics.textures);
       for (j = 0; j < SLANG_CBUFFER_MAX; j++)
       {
@@ -3831,6 +3956,13 @@ static void d3d11_deferred_build_pass(D3D11Device device,
          NULL, "main", NULL, NULL, 0,
          &p->shader, ds->feat_level_hint);
 
+   if (p->viewer_vs_src && !d3d11_compile_viewer(device, p->viewer_vs_src,
+            p->viewer_ps_src, p->path, &p->viewer_shader, &p->shader,
+            ds->feat_level_hint))
+      retro_atomic_store_release_int(&ds->failed, 1);
+   free(p->viewer_vs_src);
+   free(p->viewer_ps_src);
+   p->viewer_vs_src = p->viewer_ps_src = NULL;
    free(p->vs_src);
    free(p->ps_src);
    free(p->path);
@@ -3849,6 +3981,8 @@ static void d3d11_deferred_build_pass(D3D11Device device,
    {
       D3D11_BUFFER_DESC buf_desc;
       buf_desc.ByteWidth           = p->semantics.cbuffers[j].size;
+      if (p->viewer_semantics.cbuffers[j].size > buf_desc.ByteWidth)
+         buf_desc.ByteWidth = p->viewer_semantics.cbuffers[j].size;
       buf_desc.Usage               = D3D11_USAGE_DYNAMIC;
       buf_desc.BindFlags           = D3D11_BIND_CONSTANT_BUFFER;
       buf_desc.CPUAccessFlags      = D3D11_CPU_ACCESS_WRITE;
@@ -3858,7 +3992,11 @@ static void d3d11_deferred_build_pass(D3D11Device device,
       if (!buf_desc.ByteWidth)
          continue;
 
-      device->lpVtbl->CreateBuffer(device, &buf_desc, NULL, &p->buffers[j]);
+      if (FAILED(device->lpVtbl->CreateBuffer(device, &buf_desc, NULL, &p->buffers[j])))
+      {
+         retro_atomic_store_release_int(&ds->failed, 1);
+         return;
+      }
    }
 }
 
@@ -4057,6 +4195,22 @@ static bool d3d11_shader_load_step(void *data,
          ds->passes[i].path   = strdup(ds->shader_preset->pass[i].source.path);
          ds->shader_preset->pass[i].source.string.vertex   = NULL;
          ds->shader_preset->pass[i].source.string.fragment = NULL;
+         if (ds->viewer_colour)
+         {
+            if (!d3d11_process_viewer(ds->shader_preset, i, ds->shader_model,
+                     &semantics_map, d3d11->chain.pass[i].viewer_colour_rows,
+                     &ds->passes[i].viewer_semantics))
+            {
+               d3d11_deferred_state_free(ds);
+               deferred->state = SHADER_LOAD_FAILED;
+               deferred->driver_data = NULL;
+               return false;
+            }
+            ds->passes[i].viewer_vs_src = ds->shader_preset->pass[i].source.string.vertex;
+            ds->passes[i].viewer_ps_src = ds->shader_preset->pass[i].source.string.fragment;
+            ds->shader_preset->pass[i].source.string.vertex = NULL;
+            ds->shader_preset->pass[i].source.string.fragment = NULL;
+         }
          d3d11_deferred_build(d3d11, ds, i);
       }
 
@@ -4109,6 +4263,10 @@ static bool d3d11_shader_load_step(void *data,
       unsigned i;
       for (i = 0; i < deferred->total_passes; i++)
       {
+         d3d11->chain.pass[i].viewer_shader = ds->passes[i].viewer_shader;
+         memset(&ds->passes[i].viewer_shader, 0, sizeof(ds->passes[i].viewer_shader));
+         d3d11->chain.pass[i].viewer_semantics = ds->passes[i].viewer_semantics;
+         memset(&ds->passes[i].viewer_semantics, 0, sizeof(ds->passes[i].viewer_semantics));
          d3d11->chain.pass[i].shader = ds->passes[i].shader;
          memset(&ds->passes[i].shader, 0,
                sizeof(ds->passes[i].shader));
@@ -4400,10 +4558,33 @@ static bool d3d11_pass_build(d3d11_video_t *d3d11, unsigned i,
          return false;
    }
 
+#if defined(HAVE_RSLC) && defined(HAVE_DXGI_HDR)
+   if (d3d11->flags & D3D11_ST_FLAG_HDR_ENABLE)
+   {
+      bool built;
+      if (!d3d11_process_viewer(d3d11->chain.shader_preset, i, shader_model,
+               &semantics_map, d3d11->chain.pass[i].viewer_colour_rows,
+               &d3d11->chain.pass[i].viewer_semantics)) return false;
+      built = d3d11_compile_viewer(d3d11->device,
+            d3d11->chain.shader_preset->pass[i].source.string.vertex,
+            d3d11->chain.shader_preset->pass[i].source.string.fragment,
+            d3d11->chain.shader_preset->pass[i].source.path,
+            &d3d11->chain.pass[i].viewer_shader, &d3d11->chain.pass[i].shader,
+            feat_level_hint);
+      free(d3d11->chain.shader_preset->pass[i].source.string.vertex);
+      free(d3d11->chain.shader_preset->pass[i].source.string.fragment);
+      d3d11->chain.shader_preset->pass[i].source.string.vertex = NULL;
+      d3d11->chain.shader_preset->pass[i].source.string.fragment = NULL;
+      if (!built) return false;
+   }
+#endif
+
    for (j = 0; j < SLANG_CBUFFER_MAX; j++)
    {
       D3D11_BUFFER_DESC desc;
       desc.ByteWidth           = d3d11->chain.pass[i].semantics.cbuffers[j].size;
+      if (d3d11->chain.pass[i].viewer_semantics.cbuffers[j].size > desc.ByteWidth)
+         desc.ByteWidth = d3d11->chain.pass[i].viewer_semantics.cbuffers[j].size;
       desc.Usage               = D3D11_USAGE_DYNAMIC;
       desc.BindFlags           = D3D11_BIND_CONSTANT_BUFFER;
       desc.CPUAccessFlags      = D3D11_CPU_ACCESS_WRITE;
@@ -4413,9 +4594,26 @@ static bool d3d11_pass_build(d3d11_video_t *d3d11, unsigned i,
       if (!desc.ByteWidth)
          continue;
 
-      d3d11->device->lpVtbl->CreateBuffer(d3d11->device, &desc, NULL, &d3d11->chain.pass[i].buffers[j]);
+      if (FAILED(d3d11->device->lpVtbl->CreateBuffer(d3d11->device,
+                  &desc, NULL, &d3d11->chain.pass[i].buffers[j]))) return false;
    }
    return true;
+}
+
+static void d3d11_pass_release_programs(d3d11_pass_t *pass)
+{
+   unsigned j;
+   d3d11_release_shader(&pass->shader);
+   d3d11_release_shader(&pass->viewer_shader);
+   memset(&pass->shader, 0, sizeof(pass->shader));
+   memset(&pass->viewer_shader, 0, sizeof(pass->viewer_shader));
+   d3d11_semantics_free(&pass->semantics);
+   d3d11_semantics_free(&pass->viewer_semantics);
+   for (j = 0; j < SLANG_CBUFFER_MAX; j++)
+   {
+      Release(pass->buffers[j]);
+      pass->buffers[j] = NULL;
+   }
 }
 
 /* The passes that read the frame for an unspecified filter, built
@@ -4434,27 +4632,17 @@ static void d3d11_frame_rect_rebuild(d3d11_video_t *d3d11)
    shader_model = d3d11_shader_model(d3d11, &hint);
    for (i = 0; i < d3d11->chain.shader_preset->passes; i++)
    {
-      int j;
       pass_semantics_t *sem = &d3d11->chain.pass[i].semantics;
       if (!sem->frame_unspec || sem->frame_smooth == d3d11->chain.frame_rect.smooth)
          continue;
-      free(sem->textures);
-      sem->textures = NULL;
-      for (j = 0; j < SLANG_CBUFFER_MAX; j++)
-      {
-         free(sem->cbuffers[j].uniforms);
-         sem->cbuffers[j].uniforms = NULL;
-         Release(d3d11->chain.pass[i].buffers[j]);
-         d3d11->chain.pass[i].buffers[j] = NULL;
-      }
-      d3d11_release_shader(&d3d11->chain.pass[i].shader);
-      memset(&d3d11->chain.pass[i].shader, 0, sizeof(d3d11->chain.pass[i].shader));
+      d3d11_pass_release_programs(&d3d11->chain.pass[i]);
       if (!d3d11_pass_build(d3d11, i, shader_model, hint))
       {
          /* Built as it was, which it was before. */
          bool smooth               = d3d11->chain.frame_rect.smooth;
          RARCH_ERR("[D3D11] Pass %u did not build for the smooth "
                "setting.\n", i);
+         d3d11_pass_release_programs(&d3d11->chain.pass[i]);
          d3d11->chain.frame_rect.smooth  = !smooth;
          d3d11_pass_build(d3d11, i, shader_model, hint);
          d3d11->chain.frame_rect.smooth  = smooth;
@@ -4667,6 +4855,7 @@ static void d3d11_gfx_free(void* data)
    }
    Release(d3d11->planar_cs);
    Release(d3d11->planar_cb);
+   Release(d3d11->planar_array_cs);
 
    d3d11_release_texture(&d3d11->menu.texture);
    Release(d3d11->menu.vbo);
@@ -7481,7 +7670,7 @@ static void d3d11_add_ref(void *object)
  * preset is @src's: its parameters are the ones edited. NULL when it
  * can't be made. */
 static d3d11_chain_t *d3d11_chain_clone(d3d11_video_t *d3d11,
-      const d3d11_chain_t *src)
+      const d3d11_chain_t *src, bool viewer)
 {
    unsigned i, j;
    const char *lo   = (const char*)src;
@@ -7507,23 +7696,25 @@ static d3d11_chain_t *d3d11_chain_clone(d3d11_video_t *d3d11,
    {
       const d3d11_pass_t *sp = &src->pass[i];
       d3d11_pass_t *pass     = &c->pass[i];
-      pass->shader           = sp->shader;
+      const pass_semantics_t *sem = viewer && sp->viewer_shader.ps
+         ? &sp->viewer_semantics : &sp->semantics;
+      pass->shader           = viewer && sp->viewer_shader.ps ? sp->viewer_shader : sp->shader;
       d3d11_add_ref(pass->shader.vs);
       d3d11_add_ref(pass->shader.ps);
       d3d11_add_ref(pass->shader.gs);
       d3d11_add_ref(pass->shader.layout);
-      pass->semantics          = sp->semantics;
+      pass->semantics          = *sem;
       pass->semantics.textures = NULL;
       for (j = 0; j < SLANG_CBUFFER_MAX; j++)
          pass->semantics.cbuffers[j].uniforms = NULL;
-      if (sp->semantics.textures)
+      if (sem->textures)
       {
          int k;
-         int n = sp->semantics.texture_count + 1;
+         int n = sem->texture_count + 1;
          if (!(pass->semantics.textures = (texture_sem_t*)malloc(
                      n * sizeof(*pass->semantics.textures))))
             goto error;
-         memcpy(pass->semantics.textures, sp->semantics.textures,
+         memcpy(pass->semantics.textures, sem->textures,
                n * sizeof(*pass->semantics.textures));
          for (k = 0; k < n; k++)
             pass->semantics.textures[k].texture_data =
@@ -7531,7 +7722,7 @@ static d3d11_chain_t *d3d11_chain_clone(d3d11_video_t *d3d11,
       }
       for (j = 0; j < SLANG_CBUFFER_MAX; j++)
       {
-         const cbuffer_sem_t *sb = &sp->semantics.cbuffers[j];
+         const cbuffer_sem_t *sb = &sem->cbuffers[j];
          if (sb->uniforms)
          {
             int k;
@@ -7588,7 +7779,7 @@ static void d3d11_views_build_chains(d3d11_video_t *d3d11)
    for (i = 0; i < d3d11->views.chains.count; i++)
       if (     !d3d11->views.chains.preset[i]
             && !(d3d11->views.chains.preset[i] =
-               d3d11_chain_clone(d3d11, &d3d11->chain)))
+               d3d11_chain_clone(d3d11, &d3d11->chain, false)))
          break;
 }
 
@@ -7604,6 +7795,10 @@ static void d3d11_views_chain_frame(d3d11_video_t *d3d11, d3d11_chain_t *c,
       bool fresh, const void *sw, unsigned pitch)
 {
    unsigned dims = VIDEO_SCALE_PACK(v->width, v->height);
+   bool borrow = !in_place && c->media_owner
+      && d3d11_media_pool_begin(c->media_owner);
+   if (c->history_borrowed != borrow) c->history_made = false;
+   c->history_borrowed = borrow;
 
    if (in_place)
    {
@@ -7616,7 +7811,8 @@ static void d3d11_views_chain_frame(d3d11_video_t *d3d11, d3d11_chain_t *c,
    else
    {
       c->frame_view = NULL;
-      if (fresh)
+      if (fresh && (borrow || gfx_media_history_needed(c->media_history,
+               c->shader_preset->history_size + 1)))
       {
          unsigned k;
          unsigned n = c->shader_preset->history_size + 1;
@@ -7634,6 +7830,7 @@ static void d3d11_views_chain_frame(d3d11_video_t *d3d11, d3d11_chain_t *c,
                   &desc);
          }
          if (     !c->history_made
+               || !c->history[0].handle || !c->history[0].view
                || c->history[0].desc.Width  != v->width
                || c->history[0].desc.Height != v->height
                || c->history[0].desc.Usage  != usage
@@ -7659,7 +7856,21 @@ static void d3d11_views_chain_frame(d3d11_video_t *d3d11, d3d11_chain_t *c,
                c->history[k] = c->history[k - 1];
             c->history[0] = tmp;
          }
-         if (sw)
+         if (borrow)
+         {
+            d3d11_texture_t *h = &c->history[0];
+            d3d11_release_texture(h);
+            memset(h, 0, sizeof(*h));
+            h->desc = c->media_owner->desc;
+            h->size_data = c->media_owner->size_data;
+            h->handle = c->media_owner->handle;
+            h->view = c->media_owner->view;
+            h->handle->lpVtbl->AddRef(h->handle);
+            h->view->lpVtbl->AddRef(h->view);
+            gfx_media_history_written(c->media_history);
+            Release(res);
+         }
+         else if (sw)
          {
             D3D11_MAPPED_SUBRESOURCE mapped;
             unsigned bpp = d3d11->format == DXGI_FORMAT_R16G16B16A16_FLOAT
@@ -7686,10 +7897,15 @@ static void d3d11_views_chain_frame(d3d11_video_t *d3d11, d3d11_chain_t *c,
             box.right  = v->x + v->width;
             box.bottom = v->y + v->height;
             box.back   = 1;
-            if (c->history[0].handle)
+            if (c->history[0].handle && c->history[0].view)
+            {
                d3d11->context->lpVtbl->CopySubresourceRegion(d3d11->context,
                      (D3D11Resource)c->history[0].handle, 0, 0, 0, 0, res, 0,
                      &box);
+               gfx_media_history_written(c->media_history);
+            }
+            else
+               c->history_made = false;
             Release(res);
          }
       }
@@ -9795,7 +10011,7 @@ static bool d3d11_planar_init(d3d11_video_t *d3d11)
    Release(blob);
    if (!d3d11->planar_cs)
       return false;
-   desc.ByteWidth           = 64;
+   desc.ByteWidth           = 80;
    desc.Usage               = D3D11_USAGE_DYNAMIC;
    desc.BindFlags           = D3D11_BIND_CONSTANT_BUFFER;
    desc.CPUAccessFlags      = D3D11_CPU_ACCESS_WRITE;
@@ -9813,7 +10029,24 @@ static bool d3d11_planar_init(d3d11_video_t *d3d11)
 }
 
 #ifdef D3D11_FRAME_IMPORT
-#define D3D11_IMPORT_TEXTURES 8
+#define D3D11_IMPORT_TEXTURES 64
+
+static bool d3d11_planar_array_init(d3d11_video_t *video)
+{
+   D3DBlob blob = NULL;
+   if (video->planar_array_cs)
+      return true;
+   if (!d3d_builtin_shader_named("planar11_array", "main", "cs_5_0", &blob))
+      return false;
+   video->device->lpVtbl->CreateComputeShader(video->device,
+         blob->lpVtbl->GetBufferPointer(blob),
+         blob->lpVtbl->GetBufferSize(blob), NULL, &video->planar_array_cs);
+   Release(blob);
+   if (!video->planar_array_cs)
+      return false;
+   return true;
+}
+
 #define D3D11_IMPORT_FENCES   8
 
 /* What an imported texture opened of its producer's handles, kept
@@ -9827,6 +10060,8 @@ typedef struct d3d11_import
    unsigned                  num_fences;
    uint64_t                  tex_handle[D3D11_IMPORT_TEXTURES];
    ID3D11Texture2D          *tex[D3D11_IMPORT_TEXTURES];
+   bool                      array[D3D11_IMPORT_TEXTURES];
+   unsigned                  slice[D3D11_IMPORT_TEXTURES];
    D3D11ShaderResourceView   luma[D3D11_IMPORT_TEXTURES];
    D3D11ShaderResourceView   chroma[D3D11_IMPORT_TEXTURES];
    uint64_t                  fence_handle[D3D11_IMPORT_FENCES];
@@ -9857,6 +10092,8 @@ static void d3d11_planar_destroy(d3d11_planar_t *p)
       Release(p->plane_view[i]);
       Release(p->plane[i]);
    }
+   for (i = 0; i < GFX_MAX_FRAME_HISTORY + 2; i++)
+      Release(p->media_uavs[i]);
    Release(p->uav);
 #ifdef D3D11_FRAME_IMPORT
    if (p->import)
@@ -9910,15 +10147,18 @@ static bool d3d11_planar_plane(D3D11Device device, unsigned w, unsigned h,
 static bool d3d11_planar_convert(d3d11_video_t *d3d11,
       D3D11UnorderedAccessView uav, D3D11ShaderResourceView *views,
       unsigned width, unsigned height, unsigned yuv, bool interleaved,
-      bool swap, bool p010, const video_color_metadata_t *color, bool fp16)
+      bool swap, bool p010, const video_color_metadata_t *color, bool fp16,
+      const unsigned *region)
 {
    D3D11DeviceContext ctx          = d3d11->context;
    D3D11ShaderResourceView none[3];
    D3D11UnorderedAccessView no_uav = NULL;
-   D3D11Buffer no_cb               = NULL;
+   D3D11Buffer no_cb = NULL;
    D3D11_MAPPED_SUBRESOURCE mapped;
    float k[6], hdr[4];
 
+   if (region && !d3d11->planar_array_cs)
+      return false;
    if (!video_import_color(&yuv, color, k, hdr))
       return false;
    if (fp16)
@@ -9930,6 +10170,8 @@ static bool d3d11_planar_convert(d3d11_video_t *d3d11,
       float    *f = (float*)mapped.pData;
       uint32_t *u = (uint32_t*)mapped.pData + 8;
       memcpy((float*)mapped.pData + 12, hdr, sizeof(hdr));
+      if (region)
+         memcpy((uint32_t*)mapped.pData + 16, region, 4 * sizeof(*region));
       f[0] = k[0];
       f[1] = k[1];
       f[2] = k[2];
@@ -9945,7 +10187,8 @@ static bool d3d11_planar_convert(d3d11_video_t *d3d11,
    }
    ctx->lpVtbl->Unmap(ctx, (D3D11Resource)d3d11->planar_cb, 0);
 
-   ctx->lpVtbl->CSSetShader(ctx, d3d11->planar_cs, NULL, 0);
+   ctx->lpVtbl->CSSetShader(ctx, region ? d3d11->planar_array_cs
+         : d3d11->planar_cs, NULL, 0);
    ctx->lpVtbl->CSSetConstantBuffers(ctx, 0, 1, &d3d11->planar_cb);
    ctx->lpVtbl->CSSetShaderResources(ctx, 0, 3, views);
    ctx->lpVtbl->CSSetUnorderedAccessViews(ctx, 0, 1, &uav, NULL);
@@ -9959,6 +10202,42 @@ static bool d3d11_planar_convert(d3d11_video_t *d3d11,
    return true;
 }
 
+/* Each pooled output has a cached UAV. Choose storage with no history
+ * readers before touching planes or dispatching; publish only on success. */
+static D3D11UnorderedAccessView d3d11_planar_writable(d3d11_video_t *video,
+      d3d11_planar_t *p, D3D11ShaderResourceView *destination)
+{
+   d3d11_texture_t *t = p->texture;
+   D3D11ShaderResourceView view = t->view;
+   unsigned i;
+   *destination = view;
+   if (!t->media_versions) return p->uav;
+   if (!(view = d3d11_media_writable(video, t))) return NULL;
+   for (i = 0; i < t->media_version_count; i++)
+      if (t->media_versions[i] == view) break;
+   if (i == t->media_version_count) return NULL;
+   if (!p->media_uavs[i])
+   {
+      if (i == 0)
+      {
+         p->media_uavs[i] = p->uav;
+         p->uav->lpVtbl->AddRef(p->uav);
+      }
+      else
+      {
+         D3D11Resource resource = NULL;
+         HRESULT hr;
+         view->lpVtbl->GetResource(view, &resource);
+         hr = video->device->lpVtbl->CreateUnorderedAccessView(video->device,
+               resource, NULL, &p->media_uavs[i]);
+         Release(resource);
+         if (FAILED(hr) || !p->media_uavs[i]) return NULL;
+      }
+   }
+   *destination = view;
+   return p->media_uavs[i];
+}
+
 /* The planes of @image into @p's, from where they lie, and the dispatch
  * that converts them into its texture */
 static enum video_texture_update d3d11_planar_update(d3d11_video_t *d3d11,
@@ -9968,6 +10247,8 @@ static enum video_texture_update d3d11_planar_update(d3d11_video_t *d3d11,
    D3D11DeviceContext ctx          = d3d11->context;
    const uint8_t *c0;
    unsigned c0_stride;
+   D3D11ShaderResourceView destination;
+   D3D11UnorderedAccessView uav;
    bool swap;
 
    if (     !tp || !tp->planes[0] || !tp->planes[1] || !tp->planes[2]
@@ -9997,6 +10278,8 @@ static enum video_texture_update d3d11_planar_update(d3d11_video_t *d3d11,
    else
       return VIDEO_TEXTURE_UPDATE_REFUSED;
 
+   if (!(uav = d3d11_planar_writable(d3d11, p, &destination)))
+      return VIDEO_TEXTURE_UPDATE_REFUSED;
    ctx->lpVtbl->UpdateSubresource(ctx, (D3D11Resource)p->plane[0], 0, NULL,
          tp->planes[0], tp->strides[0], 0);
    ctx->lpVtbl->UpdateSubresource(ctx, (D3D11Resource)p->plane[1], 0, NULL,
@@ -10004,9 +10287,13 @@ static enum video_texture_update d3d11_planar_update(d3d11_video_t *d3d11,
    if (!p->interleaved)
       ctx->lpVtbl->UpdateSubresource(ctx, (D3D11Resource)p->plane[2], 0,
             NULL, tp->planes[2], tp->strides[2], 0);
-   return d3d11_planar_convert(d3d11, p->uav, p->plane_view, image->width,
-         image->height, tp->yuv, p->interleaved, swap, false, NULL, false)
-      ? VIDEO_TEXTURE_UPDATE_DONE : VIDEO_TEXTURE_UPDATE_REFUSED;
+   if (!d3d11_planar_convert(d3d11, uav, p->plane_view, image->width,
+            image->height, tp->yuv, p->interleaved, swap, false, NULL, false, NULL))
+      return VIDEO_TEXTURE_UPDATE_REFUSED;
+   d3d11_media_publish(p->texture, destination);
+   p->texture->media_history.copies = 0;
+   p->texture->media_history.managed = true;
+   return VIDEO_TEXTURE_UPDATE_DONE;
 }
 
 /* A texture for planar frames: RGBA8 a compute shader writes, its planes
@@ -10061,6 +10348,7 @@ static uintptr_t d3d11_planar_load(d3d11_video_t *d3d11,
       free(texture);
       return 0;
    }
+   texture->media_borrowable = true;
    p->next       = d3d11->planar;
    d3d11->planar = p;
    return (uintptr_t)texture;
@@ -10079,7 +10367,8 @@ static const GUID d3d11_iid_context4 =
 /* The NV12/P010 texture behind @handle, opened once, and its planes' views;
  * -1 when it cannot be read as a @w x @h frame */
 static int d3d11_import_tex(d3d11_video_t *d3d11, d3d11_import_t *imp,
-      uint64_t handle, unsigned w, unsigned h, unsigned pixfmt)
+      uint64_t handle, unsigned w, unsigned h, unsigned pixfmt,
+      unsigned slice, unsigned crop_x, unsigned crop_y)
 {
    D3D11_SHADER_RESOURCE_VIEW_DESC vd;
    D3D11_TEXTURE2D_DESC desc;
@@ -10087,32 +10376,42 @@ static int d3d11_import_tex(d3d11_video_t *d3d11, d3d11_import_t *imp,
    unsigned i;
 
    for (i = 0; i < imp->num_tex; i++)
-      if (imp->tex_handle[i] == handle)
+      if (imp->tex_handle[i] == handle && imp->slice[i] == slice)
       {
-         imp->tex[i]->lpVtbl->GetDesc(imp->tex[i], &desc);
-         return desc.Width == w && desc.Height == h
-            && desc.Format == (pixfmt == IMAGE_PIXFMT_P010
-                  ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12) ? (int)i : -1;
+         tex = imp->tex[i];
+         break;
       }
-   if (imp->num_tex >= D3D11_IMPORT_TEXTURES)
-      return -1;
-   if (FAILED(d3d11->device5->lpVtbl->OpenSharedResource1(d3d11->device5,
-         (HANDLE)(uintptr_t)handle, &d3d11_iid_texture2d, (void**)&tex)))
+   if (!tex && (imp->num_tex >= D3D11_IMPORT_TEXTURES
+         || FAILED(d3d11->device5->lpVtbl->OpenSharedResource1(d3d11->device5,
+               (HANDLE)(uintptr_t)handle, &d3d11_iid_texture2d, (void**)&tex))))
       return -1;
    tex->lpVtbl->GetDesc(tex, &desc);
-   if (     desc.Format != (pixfmt == IMAGE_PIXFMT_P010
+   if (desc.Format != (pixfmt == IMAGE_PIXFMT_P010
                ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12)
-         || desc.Width  != w || desc.Height != h)
+         || !w || !h || desc.MipLevels != 1 || desc.SampleDesc.Count != 1
+         || slice >= desc.ArraySize || crop_x > desc.Width
+         || crop_y > desc.Height || w > desc.Width - crop_x
+         || h > desc.Height - crop_y || ((crop_x | crop_y) & 1))
    {
-      Release(tex);
+      if (i == imp->num_tex) Release(tex);
       return -1;
    }
-   i = imp->num_tex;
-   vd.ViewDimension             = D3D11_SRV_DIMENSION_TEXTURE2D;
-   vd.Texture2D.MipLevels       = 1;
+   if (i < imp->num_tex)
+      return (int)i;
+   memset(&vd, 0, sizeof(vd));
+   imp->array[i] = desc.ArraySize > 1 || desc.Width != w || desc.Height != h;
+   vd.ViewDimension = imp->array[i] ? D3D11_SRV_DIMENSION_TEXTURE2DARRAY
+      : D3D11_SRV_DIMENSION_TEXTURE2D;
+   if (imp->array[i])
+   {
+      vd.Texture2DArray.MipLevels = 1;
+      vd.Texture2DArray.ArraySize = 1;
+      vd.Texture2DArray.FirstArraySlice = slice;
+   }
+   else
+      vd.Texture2D.MipLevels = 1;
    vd.Format                    = pixfmt == IMAGE_PIXFMT_P010
       ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM;
-   vd.Texture2D.MostDetailedMip = 0;
    if (FAILED(d3d11->device->lpVtbl->CreateShaderResourceView(d3d11->device,
          (D3D11Resource)tex, &vd, &imp->luma[i])))
       imp->luma[i] = NULL;
@@ -10130,6 +10429,7 @@ static int d3d11_import_tex(d3d11_video_t *d3d11, d3d11_import_t *imp,
    }
    imp->tex[i]        = tex;
    imp->tex_handle[i] = handle;
+   imp->slice[i] = slice;
    imp->num_tex++;
    return (int)i;
 }
@@ -10201,12 +10501,14 @@ static enum video_texture_update d3d11_import_texture(void *data,
       enum texture_filter_type filter)
 {
    d3d11_video_t *d3d11 = (d3d11_video_t*)data;
+   D3D11ShaderResourceView destination;
+   D3D11UnorderedAccessView uav;
    D3D11ShaderResourceView views[3];
    d3d11_planar_t *p    = NULL;
    d3d11_import_t *imp;
    ID3D11Fence *wait    = NULL;
    ID3D11Fence *done    = NULL;
-   unsigned w, h;
+   unsigned w, h, region[4];
    bool ok;
    DXGI_FORMAT output_format;
    int t;
@@ -10249,12 +10551,15 @@ static enum video_texture_update d3d11_import_texture(void *data,
       imp->owner = f->owner;
       imp->gen   = f->layout;
    }
-   if ((t = d3d11_import_tex(d3d11, imp, f->image, w, h, f->pixfmt)) < 0)
+   if ((t = d3d11_import_tex(d3d11, imp, f->image, w, h, f->pixfmt,
+            f->array_slice, f->crop_x, f->crop_y)) < 0)
    {
       d3d11_import_clear(imp);
-      t = d3d11_import_tex(d3d11, imp, f->image, w, h, f->pixfmt);
+      t = d3d11_import_tex(d3d11, imp, f->image, w, h, f->pixfmt,
+            f->array_slice, f->crop_x, f->crop_y);
    }
    if (     t < 0
+         || (imp->array[t] && !d3d11_planar_array_init(d3d11))
          || (f->wait && !(wait = d3d11_import_fence(d3d11, imp, f->wait)))
          || (f->done && !(done = d3d11_import_fence(d3d11, imp, f->done))))
    {
@@ -10268,19 +10573,28 @@ static enum video_texture_update d3d11_import_texture(void *data,
       return VIDEO_TEXTURE_UPDATE_REFUSED;
    }
 
+   if (!(uav = d3d11_planar_writable(d3d11, p, &destination)))
+      return VIDEO_TEXTURE_UPDATE_REFUSED;
    if (wait)
       d3d11->context4->lpVtbl->Wait(d3d11->context4, wait, f->wait_value);
    views[0] = imp->luma[t];
    views[1] = imp->chroma[t];
    views[2] = NULL;
-   ok       = d3d11_planar_convert(d3d11, p->uav, views, w, h, f->yuv,
+   region[0] = f->crop_x; region[1] = f->crop_y;
+   region[2] = 0; region[3] = 0;
+   ok       = d3d11_planar_convert(d3d11, uav, views, w, h, f->yuv,
          true, false, f->pixfmt == IMAGE_PIXFMT_P010, &f->color,
-         p->texture->desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT);
+         p->texture->desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT,
+         imp->array[t] ? region : NULL);
    /* read or not, the producer may have it back */
    if (done)
       d3d11->context4->lpVtbl->Signal(d3d11->context4, done, f->done_value);
    if (!ok)
       return VIDEO_TEXTURE_UPDATE_REFUSED;
+   d3d11_media_publish(p->texture, destination);
+   p->texture->media_borrowable = true;
+   p->texture->media_history.copies = 0;
+   p->texture->media_history.managed = true;
    if (!*id)
       *id = (uintptr_t)p->texture;
    return VIDEO_TEXTURE_UPDATE_DONE;
@@ -10419,7 +10733,8 @@ static void d3d11_frame_import_init(d3d11_video_t *d3d11)
          && (support & D3D11_FORMAT_SUPPORT_SHADER_LOAD))
       d3d11->import_formats |= IMAGE_PIXFMT_P010;
    d3d11->video_decode = d3d11_video_decode_init_formats(d3d11->device,
-         d3d11->import_formats);
+         d3d11->import_formats | (d3d11_planar_array_init(d3d11)
+               ? D3D11_VIDEO_DECODE_SHADER_DPB : 0));
    RARCH_LOG("[D3D11] Video previews %s.\n", d3d11->video_decode
          ? "decode on the GPU where it can" : "decode on the CPU");
 }
@@ -10541,6 +10856,8 @@ static uintptr_t d3d11_gfx_load_texture_internal(
             0, src_format, image->pixels, texture);
    }
 
+   texture->media_history.managed = true;
+   texture->media_borrowable = true;
    texture->lend_bpp = image->fp16
       ? (texture->desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT ? 8 : 0)
       : (!image->pix10 && !image->supports_rgba && !image->compressed
@@ -10563,9 +10880,7 @@ static void d3d11_gfx_unload_texture_internal(d3d11_video_t *d3d11,
    if (d3d11)
       d3d11_planar_forget(d3d11, handle);
 
-   Release(texture->view);
-   Release(texture->staging);
-   Release(texture->handle);
+   d3d11_release_texture(texture);
    free(texture);
 }
 
@@ -10704,6 +11019,7 @@ static enum video_texture_update d3d11_gfx_update_texture_internal(
    D3D11DeviceContext ctx   = d3d11->context;
    d3d11_texture_t *texture = (d3d11_texture_t*)handle;
    D3D11Resource upload;
+   D3D11ShaderResourceView destination;
    HRESULT hr;
 
    if (d3d11 && image->planar)
@@ -10717,6 +11033,10 @@ static enum video_texture_update d3d11_gfx_update_texture_internal(
    if (     !d3d11 || !texture
          || texture->desc.Width  != image->width
          || texture->desc.Height != image->height)
+      return VIDEO_TEXTURE_UPDATE_REFUSED;
+   destination = texture->view;
+   if (texture->media_versions
+         && !(destination = d3d11_media_writable(d3d11, texture)))
       return VIDEO_TEXTURE_UPDATE_REFUSED;
    if (texture->lend)
    {
@@ -10761,12 +11081,14 @@ static enum video_texture_update d3d11_gfx_update_texture_internal(
    upload = (D3D11Resource)texture->staging;
 
 upload:
+   d3d11_media_publish(texture, destination);
    box.left   = 0;
    box.top    = 0;
    box.front  = 0;
    box.right  = image->width;
    box.bottom = image->height;
    box.back   = 1;
+   texture->media_history.copies = 0;
    ctx->lpVtbl->CopySubresourceRegion(ctx, (D3D11Resource)texture->handle,
          0, 0, 0, 0, upload, 0, &box);
    if (texture->desc.MiscFlags & D3D11_RESOURCE_MISC_GENERATE_MIPS)
@@ -10941,7 +11263,8 @@ static bool d3d11_hw_ring_present_slot(void *data, unsigned slot)
 /* No GPU fence is needed: every use of the core's texture is ordered by
  * the immediate context, which is the only place anything executes.
  * What the ring waits for is the video thread having replayed a slot,
- * a CPU event. Fences here are Win32 auto-reset events. */
+ * which the ring's own hand-over already says: the fences are
+ * hw_fence_issued_*. */
 /* Video thread, version 3: the frame reads the core's own texture. The
  * wrapper holds a reference to it for as long as the slot does; this
  * takes the frame's own, under the lock, as present_slot does for
@@ -10966,41 +11289,6 @@ static bool d3d11_hw_ring_install(void *data, const void *image,
    d3d11->hw_direct.eligible     = true;
    d3d11_turns_frontend_leave(&d3d11->hw_v2.lock);
    return true;
-}
-
-static bool d3d11_hw_ring_fence_new(void *data, void **fence)
-{
-   HANDLE ev;
-   (void)data;
-   if (!fence)
-      return false;
-   if (!(ev = CreateEvent(NULL, FALSE, FALSE, NULL)))
-      return false;
-   *fence = (void*)ev;
-   return true;
-}
-
-static void d3d11_hw_ring_fence_free(void *data, void *fence)
-{
-   (void)data;
-   if (fence)
-      CloseHandle((HANDLE)fence);
-}
-
-static void d3d11_hw_ring_fence_signal(void *data, void *fence)
-{
-   (void)data;
-   if (fence)
-      SetEvent((HANDLE)fence);
-}
-
-static bool d3d11_hw_ring_fence_wait(void *data, void *fence, unsigned timeout_us)
-{
-   (void)data;
-   if (!fence)
-      return true;
-   return WaitForSingleObject((HANDLE)fence, timeout_us == HW_RING_WAIT_FOREVER
-         ? INFINITE : (timeout_us + 999) / 1000) == WAIT_OBJECT_0;
 }
 
 static void d3d11_hw_ring_free(d3d11_video_t *d3d11)
@@ -11068,7 +11356,8 @@ static bool d3d11_gfx_supports_texture_format(void* data,
    if (fmt == TEXTURE_GPU_FORMAT_RGBA16F)
       return v && v->device;
    /* A compute shader's typed store to R8G8B8A8 is feature level 11 */
-   if (fmt == TEXTURE_GPU_FORMAT_YUV420)
+   if (fmt == TEXTURE_GPU_FORMAT_YUV420
+         || fmt == TEXTURE_GPU_FORMAT_YUV420_STRIDED)
       return v && v->device
          && !retro_atomic_load_acquire_int(&v->planar_failed)
          && v->supportedFeatureLevel >= D3D_FEATURE_LEVEL_11_0;
@@ -11150,6 +11439,7 @@ static uintptr_t d3d11_gfx_load_texture_compressed(void* video_data,
             (D3D11Resource)texture->handle, &view_desc, &texture->view);
    }
 
+   texture->media_history.managed = true;
    texture->size_data.x = (float)tc->mips[0].width;
    texture->size_data.y = (float)tc->mips[0].height;
    texture->size_data.z = 1.0f / (float)tc->mips[0].width;
@@ -11257,10 +11547,10 @@ static const video_poke_interface_t d3d11_poke_interface = {
    d3d11_present_last,
    d3d11_get_last_present_time,
    d3d11_hw_ring_install, /* version 3 frames: the core's own texture */
-   d3d11_hw_ring_fence_new,
-   d3d11_hw_ring_fence_free,
-   d3d11_hw_ring_fence_signal,
-   d3d11_hw_ring_fence_wait,
+   hw_fence_issued_new,
+   hw_fence_issued_free,
+   hw_fence_issued_signal,
+   hw_fence_issued_wait,
    d3d11_hw_ring_capture,
    d3d11_hw_ring_present_slot,
    d3d11_hw_ring_context_new,
@@ -11366,6 +11656,8 @@ video_driver_t video_d3d11 = {
 };
 
 #ifdef HAVE_SLANG
+#include "../common/hdr_viewer_colour.h"
+
 static bool gfx_display_d3d11_media_shader_draw(void *data, uintptr_t image,
       unsigned source_dims, unsigned video_dims, unsigned pos, unsigned dims)
 {
@@ -11385,10 +11677,15 @@ static bool gfx_display_d3d11_media_shader_draw(void *data, uintptr_t image,
    if (!video || !texture || !video->media_shader_info
          || !video->media_shader_info->shader_active
          || !video->chain.shader_preset) return false;
+#ifdef HAVE_DXGI_HDR
+   if ((video->flags & D3D11_ST_FLAG_HDR_ENABLE)
+         && texture->desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT
+         && !video->chain.pass[0].viewer_shader.ps) return false;
+#endif
    if (!video->media_shader_chain && !video->media_shader_attempted)
    {
       video->media_shader_attempted = true;
-      video->media_shader_chain = d3d11_chain_clone(video, &video->chain);
+      video->media_shader_chain = d3d11_chain_clone(video, &video->chain, true);
    }
    if (!(chain = video->media_shader_chain)) return false;
    if (!video->views.tried) d3d11_views_init(video);
@@ -11401,9 +11698,18 @@ static bool gfx_display_d3d11_media_shader_draw(void *data, uintptr_t image,
    view.width = VIDEO_SCALE_W(source_dims);
    view.height = VIDEO_SCALE_H(source_dims);
    d3d11_views_bind(video);
+   gfx_media_history_begin(&texture->media_history, (uintptr_t)chain,
+         chain->media_source == image, chain->history_made
+            && chain->history[0].handle && chain->history[0].view
+            && chain->rt_frame_dims == source_dims);
+   chain->media_source = image;
+   chain->media_history = &texture->media_history;
+   chain->media_owner = texture;
    chain->history[0].size_data = texture->size_data;
    d3d11_views_chain_frame(video, chain, &view, dims, texture->view,
          source_dims, chain->shader_preset->history_size == 0, true, NULL, 0);
+   chain->media_history = NULL;
+   chain->media_owner = NULL;
    d3d11_chain_frame(video, chain, video->media_shader_info,
          video->media_shader_frame, true);
    chain->mvp_last_pass = video->ubo_values.mvp;
@@ -11412,6 +11718,17 @@ static bool gfx_display_d3d11_media_shader_draw(void *data, uintptr_t image,
       chain->pass[pass_index].rotation = 0;
       chain->pass[pass_index].frame_direction = 1;
       chain->pass[pass_index].source_hdr = 0;
+      chain->pass[pass_index].passthrough = 0;
+#ifdef HAVE_DXGI_HDR
+      chain->pass[pass_index].hdr_mode = 0;
+      chain->pass[pass_index].enable_hdr = 0.0f;
+      chain->pass[pass_index].hdr10 = 0.0f;
+      chain->pass[pass_index].inverse_tonemap = 0.0f;
+      hdr_viewer_colour_rows(chain->pass[pass_index].viewer_colour_rows,
+            (video->flags & D3D11_ST_FLAG_HDR_ENABLE)
+               && texture->desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT,
+            video->hdr.menu_nits, video->hdr.ubo_values.expand_gamut);
+#endif
       chain->pass[pass_index].core_aspect = (float)view.width / view.height;
       chain->pass[pass_index].core_aspect_rot = chain->pass[pass_index].core_aspect;
    }

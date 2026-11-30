@@ -174,7 +174,8 @@ struct rwebm_video_stream
    int          is_fp16;    /* last decoded frame written so          */
    int          emit_argb;  /* emit ARGB words instead of the default
                                R,G,B,A memory order (8-bit paths)     */
-   int          want_planar; /* frames into 'out' as packed I420     */
+   struct texture_planar borrowed_planar; /* decoder-owned, until next step */
+   int          want_planar; /* 0: RGB, 1: I420, 2: borrow, 3: tight borrow */
    unsigned     planar_yuv; /* IMAGE_YUV_FLAG_* of the last such frame */
 };
 
@@ -1245,8 +1246,57 @@ int rwebm_video_stream_set_planar(rwebm_video_stream_t *s, int planar)
 {
    if (!s || (planar && !rwebm_video_stream_can_planar(s)))
       return 0;
-   s->want_planar = planar ? 1 : 0;
+   s->want_planar = planar;
+   s->borrowed_planar.planes[0] = NULL;
    return 1;
+}
+
+bool rwebm_video_stream_retain_planar(const rwebm_video_stream_t *s,
+      void **owner, void (**release)(void*))
+{
+   void *held;
+   if (!s || !owner || !release || !s->borrowed_planar.planes[0])
+      return false;
+   if (s->codec == RWEBM_CODEC_VP8)
+   {
+      held = rvp8_video_retain_planes(s->vp8);
+      if (!held) return false;
+      *owner = held;
+      *release = rvp8_video_release_planes;
+      return true;
+   }
+#ifdef HAVE_RVP9
+   if (s->codec == RWEBM_CODEC_VP9)
+   {
+      held = rvp9_retain_planes(s->vp9, s->borrowed_planar.planes[0]);
+      if (!held) return false;
+      *owner = held;
+      *release = rvp9_release_planes;
+      return true;
+   }
+#endif
+   if (s->codec == RWEBM_CODEC_H265)
+   {
+      held = rh265_video_retain_planes(s->h265);
+      if (!held) return false;
+      *owner = held;
+      *release = rh265_video_release_planes;
+      return true;
+   }
+   if (s->codec != RWEBM_CODEC_H264) return false;
+   held = rh264_video_retain_planes(s->h264);
+   if (!held) return false;
+   *owner = held;
+   *release = rh264_video_release_planes;
+   return true;
+}
+
+const struct texture_planar *rwebm_video_stream_borrowed_planar(
+      const rwebm_video_stream_t *s)
+{
+   return s && (s->want_planar == 2 || s->want_planar == 3)
+      && s->borrowed_planar.planes[0]
+      ? &s->borrowed_planar : NULL;
 }
 
 unsigned rwebm_video_stream_planar_yuv(const rwebm_video_stream_t *s)
@@ -1271,10 +1321,26 @@ static int rwebm_video_planar(rwebm_video_stream_t *s,
       matrix = h >= 720 ? 1 : 5;
    if (matrix == 9 || matrix == 10)
       return -1;
-   image_yuv_420_pack((uint8_t*)s->out, s->width, s->height,
-         y, (unsigned)ys, u, v, (unsigned)uvs, (unsigned)w, (unsigned)h);
    s->planar_yuv = (matrix == 1 ? IMAGE_YUV_FLAG_BT709 : 0)
       | (full ? IMAGE_YUV_FLAG_FULL_RANGE : 0);
+   s->borrowed_planar.planes[0] = NULL;
+   if ((s->want_planar == 2 || s->want_planar == 3)
+         && (unsigned)w >= s->width && (unsigned)h == s->height
+         && (s->want_planar == 2 || ((unsigned)ys == s->width
+               && (unsigned)uvs == (s->width + 1) / 2)))
+   {
+      s->borrowed_planar.planes[0] = y;
+      s->borrowed_planar.planes[1] = u;
+      s->borrowed_planar.planes[2] = v;
+      s->borrowed_planar.strides[0] = (unsigned)ys;
+      s->borrowed_planar.strides[1] = (unsigned)uvs;
+      s->borrowed_planar.strides[2] = (unsigned)uvs;
+      s->borrowed_planar.chroma_step = 1;
+      s->borrowed_planar.yuv = s->planar_yuv;
+   }
+   else
+      image_yuv_420_pack((uint8_t*)s->out, s->width, s->height,
+            y, (unsigned)ys, u, v, (unsigned)uvs, (unsigned)w, (unsigned)h);
    return 1;
 }
 
@@ -3862,7 +3928,6 @@ int rwebm_video_process_image(rwebm_video_t *webm, void **buf,
    rwebm_video_stream_t *s;
    const uint32_t *frame;
    uint32_t *out;
-   size_t n;
    int r;
    int duration_ms = 0;
 
@@ -3980,17 +4045,13 @@ int rwebm_video_process_image(rwebm_video_t *webm, void **buf,
    }
    else
    {
-      n = (size_t)s->width * s->height;
-      if (!(out = (uint32_t*)malloc(n * sizeof(uint32_t))))
+      /* Hand the renderer's canvas to the image owner. Playback either
+       * renders into a caller's slot or allocates a new canvas; it must
+       * never overwrite or free the still after this transfer. */
+      if (!frame || frame != s->frame)
          goto fail;
-
-      /* The canvas is already in the caller's channel order: 10-bit
-       * output is packed XRGB2101010, and the 8-bit blit emitted ARGB
-       * or ABGR words per supports_rgba (set at the scan/decode
-       * transition above), so the copy is verbatim in every case - the
-       * per-pixel R/B swizzle this replaced was a full extra pass over
-       * the frame. */
-      memcpy(out, frame, n * sizeof(uint32_t));
+      out = s->frame;
+      s->frame = NULL;
    }
 
    if (width)
