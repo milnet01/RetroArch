@@ -1,6 +1,6 @@
 <!-- ants-roadmap-format: 1 -->
 <!-- Generated from the Ants Terminal roadmap store. Edit it with roadmap_log; hand edits are discarded by the next write. -->
-<!-- ants-roadmap-id-high-water: RETR=80 RETR#S=160 -->
+<!-- ants-roadmap-id-high-water: RETR=81 RETR#S=160 -->
 
 # RetroArch Fork — Roadmap
 
@@ -3301,7 +3301,7 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   Kind: investigate.
   Source: user-report-2026-11-04.
 
-- 🚧 [RETR-0079] **FIX — Cursor still jumps to the top on Content Downloader and Contentless Cores while cores update.**
+- ✅ [RETR-0079] **FIX — Cursor still jumps to the top on Content Downloader and Contentless Cores while cores update.**
   Reported 2026-11-30 on the installed 96975ec899 build (cores updated
   07:40 that morning). RETR-0065's screen still holds: cursor-test.sh
   on the installed binary, 113 presses, 0 jumps.
@@ -3319,6 +3319,23 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   the user's config. Contentless fix caution: the cached index exists
   for the return from Quick Menu (comment in action_ok_contentless_core_run);
   keep that working.
+  2026-11-30: reproduced and built (f1a3bc2c23 on local/fixes-2026-09).
+  The earlier 0-jump runs were void: the 24-core update ended before
+  the presses began. ra-cursor/cursor-test3.sh navigates by entry name
+  (nav.py), logs downloads per press, and updates 76 cores. Installed
+  96975ec899: 14 jumps on Content Downloader, 34 in a category, 13 on
+  Contentless Cores. Fixed build: 0 on each. Cause: Content Downloader
+  and its categories set MD_FLAG_NEED_CLEAR on every build; Contentless
+  Cores re-applied its cached index on every build. Fix: RETR-0065's
+  refresh test, shared as menu_displaylist_is_refresh(); the cached
+  index applies only when the buffer holds other entries (the Quick
+  Menu's, on the return from it). Back from a core's Quick Menu still
+  lands on that core (regress.sh). Push gating.
+  2026-11-30: pushed (f1a3bc2c23) with the pre-push gate skipped,
+  user-authorised: 23 of 24 jobs PASS; the one FAIL is upstream's
+  rmp3_gapless_test mpeg2_22k case, broken by the ffmpeg 9.1 update (see
+  RETR-0081), not by this change. Installed; previous build kept as
+  retroarch.2026-11-23.
   **Layman:** The download-screen fix from last week holds, but two other screens still throw the cursor back to the top during core updates.
   Kind: fix.
   Source: user-report-2026-11-30.
@@ -3333,6 +3350,22 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   **Layman:** A trophy marker next to each game that has achievements, so you know before you start it.
   Kind: feature.
   Source: user-request-2026-11-30.
+
+- 📋 [RETR-0081] **INVESTIGATE — rmp3_gapless_test's MPEG-2 case fails the local gate since the ffmpeg 9.1 update.**
+  Upstream's libretro-common/samples/formats/mp3/rmp3_gapless_test
+  (vendored), case mpeg2_22k: "the length is known up front" and
+  "33333 samples in, 33862 out" FAIL; the other two cases pass.
+  Reproduced with ffmpeg 9.1 alone (installed 2026-11-25): atrim gives
+  33333 samples, but ffmpeg's own decode of its libmp3lame MPEG-2
+  22 kHz 32k encode gives 33862; a 44.1 kHz encode round-trips exact.
+  So the encoder's tag no longer trims MPEG-2 streams; our decoder
+  agrees with ffmpeg. Last green gate 2026-11-23. Next: confirm the
+  Info/LAME tag bytes, then tell upstream (test owner) or adapt the
+  test there; no local-only change to libretro-common. Blocks every
+  gated push from ra-fixes until resolved.
+  **Layman:** A sound-file test started failing after a system update to the ffmpeg tool, so every push is blocked until it's sorted.
+  Kind: investigate.
+  Source: gate-failure-2026-11-30.
 
 ### 📝 Cold-eyes 2026-07-04
 
