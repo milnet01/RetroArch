@@ -23,7 +23,9 @@
 #   this host's packages stand in for the runner's. A default run also leaves
 #   out the wall-clock steps in TIMING_STEPS unless the push changes a file
 #   their test builds, and runs them after waiting for a quiet machine. Every
-#   run leaves out the steps in HOST_SKIP_STEPS, each with its reason. The
+#   run leaves out the steps in HOST_SKIP_STEPS, each with its reason, and
+#   passes a step whose only failures are the checks HOST_KNOWN_FAILS names,
+#   saying so. The
 #   steps get ccache, as the workflows' "Enable ccache" step gives them on
 #   GitHub, from a cache of their own under the trees' directory (below). A
 #   job using a workflow feature the runner does not honour (a template
@@ -711,6 +713,40 @@ declare -A HOST_SKIP_STEPS=(
     ["Sniff and fold FFmpeg's files with audio_transfer"]="FFmpeg 9's g.wma decodes 32722 frames against the source's 32193; ubuntu's FFmpeg passes (RETR-0071)"
     ["Decode audio_transfer's ATRAC files with FFmpeg"]="FFmpeg 9 decodes at3_stereo.wav differently from ubuntu's FFmpeg, which agrees within 6e-08 (RETR-0071)"
 )
+# Host mismatches inside a step: a test whose listed checks fail here for
+# the same reason. The step still runs, and passes when those checks are
+# its only failures; any other failure fails it. Each test maps to its
+# failing checks as "<case>/<check>", sorted and joined by "|", and in
+# HOST_KNOWN_REASON to the reason, naming the roadmap item that removes it.
+declare -A HOST_KNOWN_FAILS=(
+    [rmp3_gapless_test]="mpeg2_22k/a seek reads to the same end|mpeg2_22k/mpeg2_22k: 33333 samples in, 33862 out|mpeg2_22k/mpeg2_22k: the length is known up front"
+)
+declare -A HOST_KNOWN_REASON=(
+    [rmp3_gapless_test]="FFmpeg 9.1 tags MPEG-2 streams with LAME delay 47, not 576; libretro/RetroArch#20208 (RETR-0081)"
+)
+
+# host_known_fails <step log> : succeed when the step ran to its summary and
+# every failure it logged is a HOST_KNOWN_FAILS test failing on exactly its
+# listed checks, naming each.
+host_known_fails() {
+    local t got n said=""
+    n="$(grep -c '^::error' "$1")"
+    [ "$n" -gt 0 ] && grep -qx "  Failed: $n" "$1" || return 1
+    grep '^::error' "$1" | grep -qv '^::error title=Test failed::[^ ]* exited with status 1$' && return 1
+    for t in $(sed -n 's/^::error title=Test failed::\([^ ]*\) exited with status 1$/\1/p' "$1"); do
+        [ -n "${HOST_KNOWN_FAILS[$t]:-}" ] || return 1
+        got="$(awk -v t="$t" '
+            $0 ~ "^\\[run\\] .*/" t "$" { on = 1; next }
+            !on { next }
+            $0 == "::error title=Test failed::" t " exited with status 1" { exit }
+            /^[^ ].*:$/ { c = $1; sub(/:$/, "", c); next }
+            /^  .* FAIL$/ { s = $0; sub(/^  /, "", s); sub(/ +FAIL$/, "", s); print c "/" s }' "$1" \
+            | LC_ALL=C sort | paste -sd'|')"
+        [ "$got" = "${HOST_KNOWN_FAILS[$t]}" ] || return 1
+        said+="== known host failure, accepted: $t (${HOST_KNOWN_REASON[$t]})"$'\n'
+    done
+    printf '%s' "$said"
+}
 
 QUIET_LOAD="${LOCAL_CI_QUIET_LOAD:-6}"     # one-minute load average
 QUIET_WAIT="${LOCAL_CI_QUIET_WAIT:-3600}"  # seconds, then run regardless
@@ -774,7 +810,7 @@ done
 # names for <job>, natively, from a fresh export of the ref, stopping at the
 # first step that fails, as a runner does.
 run_workflow_job() {
-    local wf="${JOB_SOURCE[$1]%%:*}" wj="${JOB_SOURCE[$1]#*:}" w st name
+    local wf="${JOB_SOURCE[$1]%%:*}" wj="${JOB_SOURCE[$1]#*:}" w st name t
     local WF_MATRIX="${JOB_MATRIX[$1]:-}" WF_SKIP_STEPS WF_HOST_SKIPS
     export WF_MATRIX WF_SKIP_STEPS WF_HOST_SKIPS
     w="$(mktemp -d "$LOGDIR/$1.XXXX")" && export_tree "$w" && mkdir "$w.tmp" || return 1
@@ -794,7 +830,14 @@ run_workflow_job() {
             CCACHE_BASEDIR="$w" CCACHE_NOHASHDIR=1 RUNNER_TEMP="$w.tmp" \
             GITHUB_WORKSPACE="$w" WINEPREFIX="$w.tmp/wine" \
             LOCAL_CI_WINE_BASE="$w.tmp/wine-base.env" &&
-          env -0 >"$LOCAL_CI_WINE_BASE" && bash "$st" ) || { echo "== step FAILED: $name"; return 1; }
+          env -0 >"$LOCAL_CI_WINE_BASE" && bash "$st" ) | tee "$st.log"
+        [ "${PIPESTATUS[0]}" -eq 0 ] || host_known_fails "$st.log" \
+            || { echo "== step FAILED: $name"; return 1; }
+        for t in "${!HOST_KNOWN_FAILS[@]}"; do
+            if grep -qxF "[pass] $t" "$st.log"; then
+                echo "== note: $t passes now; take it off HOST_KNOWN_FAILS"
+            fi
+        done
     done
 }
 
