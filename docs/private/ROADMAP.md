@@ -3347,6 +3347,13 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   computes), a lookup against RetroAchievements while logged in, and a
   saved result so each game is checked once. Spans cheevos, playlist and
   the menu drivers: run write-spec before building.
+  User choices 2026-11-30: check runs in the background when a
+  playlist opens (entries not yet checked); marker is a small trophy
+  icon beside the name in Ozone/XMB/MaterialUI, a text symbol in RGUI.
+  Research: rcheevos rc_api_init_fetch_hash_library_request fetches a
+  console's hash->game_id list in one request, no credentials; local
+  match only, nothing about the library is sent. Spec in progress:
+  docs/private/specs/2026-11-30-playlist-achievements-marker.md.
   **Layman:** A trophy marker next to each game that has achievements, so you know before you start it.
   Kind: feature.
   Source: user-request-2026-11-30.
