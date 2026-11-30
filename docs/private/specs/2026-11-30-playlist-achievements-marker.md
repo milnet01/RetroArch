@@ -69,11 +69,12 @@ settings->bools.cheevos_enable
 
 `cheevos_playlist_marker` is a new boolean setting ("Show Achievements in
 Playlists") in the Achievements settings group, added the way
-`cheevos_badges_enable` is: `configuration.h`, `configuration.c`
-(`SETTING_BOOL`, default `true` written inline as that setting does),
-`menu/menu_setting.c`, `msg_hash.h`, `msg_hash_lbl_str.h`,
-`intl/msg_hash_us.h`, `menu/cbs/menu_cbs_sublabel.c`. Everything is under
-`#ifdef HAVE_CHEEVOS`.
+`cheevos_badges_enable` is, in each file
+`grep -rl -e cheevos_badges_enable -e CHEEVOS_BADGES_ENABLE --include='*.[ch]' .`
+lists, except `cheevos/cheevos.c`, which only reads it, and the translations
+under `intl/` other than `msg_hash_us.h` and `msg_hash_lbl.h`. The default is
+`true` in both `configuration.c`'s `SETTING_BOOL` and `menu/menu_setting.c`'s
+`CONFIG_BOOL`. Everything is under `#ifdef HAVE_CHEEVOS`.
 
 A password without a token (never logged in) does not activate it: the
 feature does not log in. The token appears after the first game load logs in.
@@ -108,24 +109,33 @@ id (e.g. `"Nintendo - Super Nintendo Entertainment System"` →
 
 - **Mapped:** hash with `rc_hash_generate(hash, console_id, &iter)`: one hash.
 - **Unmapped:** hash with `rc_hash_iterate`, keeping each `(console, hash)`
-  pair it yields.
+  pair it yields. For an archive, iterate twice: on the archive path, and on
+  the member as §4.4 reads it.
 
 ### 4.4 Fingerprinting
 
 The fingerprint must be the one a game load computes (INV-1).
 
 - Each hash uses its own `rc_hash_iterator_t` with its own `callbacks`
-  (file reader on `filestream_*`, CD reader matching
+  (file reader on `filestream_*` except for `.rvz`, CD reader matching
   `rc_hash_handle_cd_open_track`). The global hooks
   `rc_hash_reset_cdreader_hooks` installs are not changed.
 - **Arcade** (console `RC_CONSOLE_ARCADE`): path only. rcheevos hashes the file
   name, so no file is read.
-- **Archive on a non-arcade console** (`.zip`, `.7z`, or a `path#member`
+- **Archive on a non-arcade or unmapped console** (`.zip`, `.7z`, or a `path#member`
   entry): the member is read into memory with libretro-common's
-  `file_archive_*` (the named member, else the first file) and hashed as a
+  `file_archive_*` (the named member; else, as `content_file_get_path` in
+  `tasks/task_content.c` picks, the alphabetically first member whose
+  extension the entry's core supports) and hashed as a
   buffer, with the member name as the iterator's path. That is what a game
-  load hashes after content extraction. A member larger than 64 MiB is not
-  read; the entry stays unmarked.
+  load hashes when RetroArch extracts the content. A core whose
+  `retro_system_info` sets `block_extract` is given the archive itself, which
+  the load hashes as an arcade file name; the member hash does not match it
+  (§6). A member larger than 64 MiB is not read; the entry stays unmarked.
+- **`.rvz`**, under `HAVE_CHEEVOS_RVZ` as in `rcheevos_load`: the console
+  comes from `rcheevos_rvz_get_console_id`, and the iterator's file reader is
+  the `rcheevos_rvz_*` functions (`cheevos/cheevos_rvz.h`). An unknown console
+  leaves the entry unmarked.
 - `.m3u`, `.cue`, `.chd`: the iterator's own handling.
 
 ### 4.5 Cache files
@@ -153,7 +163,8 @@ dropped from its entries file.
 ### 4.6 The background task
 
 `menu_displaylist_parse_playlist` (`menu/menu_displaylist.c`) calls a new
-`rcheevos_playlist_marker_scan(playlist_t*)` when §4.1 holds. It pushes one
+`rcheevos_playlist_marker_scan(playlist_t*)` when §4.1 holds and no content
+is running (INV-6). It pushes one
 task per playlist path; a task already queued for that path is not duplicated
 (finder on the handler, as `task_push_pl_thumbnail_download` does). The task
 (pattern: `tasks/task_pl_thumbnail_download.c`):
@@ -191,7 +202,7 @@ list rebuild is requested, so the cursor never moves (RETR-0082).
 
 - **INV-1** — The hash recorded for an entry equals the hash
   `rc_client_begin_identify_and_load_game` computes when that entry is loaded
-  with the playlist's core.
+  with the playlist's core, unless that core blocks archive extraction (§4.4).
   *Test:* `tests-other/cheevos_playlist/hash_test.c`: a generated Mega Drive
   image zipped as `game.zip`, in a playlist named
   `Sega - Mega Drive - Genesis`; the recorded hash must equal
@@ -270,7 +281,8 @@ paths.
 | Token invalid or expired | Progress request fails; feature stops until the token changes; one log line |
 | Content file missing or unreadable | Entry not marked; no cache record, so it is tried on the next scan |
 | Playlist of an unmapped system | Iterator candidates used (§4.3); a hash may match on more than one console, which is harmless because any match marks |
-| Archive with several ROMs | Named member, else first file; may differ from what the core loads, so the entry may stay unmarked |
+| Zipped entry whose core blocks archive extraction | Member hash recorded; the load hashes the archive as an arcade file name, so a marker can show for a game the load does not identify |
+| Archive with several ROMs and no core on the entry | The pick of §4.4 has no extension list; the first member is used, which may differ from what is loaded, so the entry may stay unmarked |
 | Very large playlist | One entry per task iteration; menu stays responsive; markers fill in as batches publish |
 | Cache directory not writable | Results kept in memory for the session; rescan next start |
 | Game started mid-scan | Task cancels (INV-6); finished entries are already cached |
@@ -315,7 +327,8 @@ paths.
   already carries it. Deferred; not yet queued.
 - A MaterialUI trophy icon. Needs an asset in libretro's assets repository.
   Deferred; not yet queued.
-- Picking the right member of a multi-ROM archive. Deferred; not yet queued.
+- Picking the right member of a multi-ROM archive on an entry with no core.
+  Deferred; not yet queued.
 - Logging in from the menu to obtain a token. Deferred; not yet queued.
 
 ## 10. What checks this
