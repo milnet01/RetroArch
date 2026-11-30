@@ -1,6 +1,6 @@
 <!-- ants-roadmap-format: 1 -->
 <!-- Generated from the Ants Terminal roadmap store. Edit it with roadmap_log; hand edits are discarded by the next write. -->
-<!-- ants-roadmap-id-high-water: RETR=78 RETR#S=160 -->
+<!-- ants-roadmap-id-high-water: RETR=80 RETR#S=160 -->
 
 # RetroArch Fork — Roadmap
 
@@ -1905,6 +1905,9 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   docs/private/reviews/2026-11-23-findings/.
   2026-11-23: the Waiting-on above was answered 2026-11-11 (#20069
   opened, user-approved); nothing waits on the user here.
+  2026-11-30: #20166 (strftime_am_pm_test in a 24-hour locale) merged
+  upstream 2026-11-23T18:35Z (gh pr view). The website's stats server
+  reported it; no message to send.
   **Layman:** Many fork fixes would help the official project too; sending them upstream shrinks the gap we have to maintain.
   Kind: chore.
 
@@ -3297,6 +3300,39 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   **Layman:** When you back out to the Main Menu, the cursor starts at the top instead of on the item you came from.
   Kind: investigate.
   Source: user-report-2026-11-04.
+
+- 🚧 [RETR-0079] **FIX — Cursor still jumps to the top on Content Downloader and Contentless Cores while cores update.**
+  Reported 2026-11-30 on the installed 96975ec899 build (cores updated
+  07:40 that morning). RETR-0065's screen still holds: cursor-test.sh
+  on the installed binary, 113 presses, 0 jumps.
+  Code: DISPLAYLIST_CORE_CONTENT and _CORE_CONTENT_DIRS set
+  MD_FLAG_NEED_CLEAR on every build (RETR-0065's pattern);
+  DISPLAYLIST_CONTENTLESS_CORES re-applies menu_st->contentless_core_ptr
+  (0 unless a core was run from the list) on every build.
+  Not reproduced headless yet (ra-cursor/cursor-test2.sh <bin>
+  content|contentless): 0 jumps during Update Installed Cores on both
+  screens, and 0 on Content Downloader during five content downloads.
+  The content-dirs list did rebuild during the update without moving
+  the cursor; the contentless tab was not rebuilt at all. A run with the
+  user's own retroarch.cfg merged in failed to navigate (their menu rows
+  differ). Next: make the harness navigate by entry name, rerun with
+  the user's config. Contentless fix caution: the cached index exists
+  for the return from Quick Menu (comment in action_ok_contentless_core_run);
+  keep that working.
+  **Layman:** The download-screen fix from last week holds, but two other screens still throw the cursor back to the top during core updates.
+  Kind: fix.
+  Source: user-report-2026-11-30.
+
+- 📋 [RETR-0080] **FEATURE — Show in the game list which games have RetroAchievements.**
+  User choice 2026-11-30: a marker beside the game's name in the
+  playlist (recommended option, chosen over the info screen only).
+  Needs: an rcheevos hash per playlist entry (the same hash a game load
+  computes), a lookup against RetroAchievements while logged in, and a
+  saved result so each game is checked once. Spans cheevos, playlist and
+  the menu drivers: run write-spec before building.
+  **Layman:** A trophy marker next to each game that has achievements, so you know before you start it.
+  Kind: feature.
+  Source: user-request-2026-11-30.
 
 ### 📝 Cold-eyes 2026-07-04
 

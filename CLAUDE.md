@@ -1,102 +1,81 @@
 # CLAUDE.md
 
-Project-specific guidance for Claude Code in this repository. Layers on top of `~/.claude/CLAUDE.md` (global rules). It adds RetroArch-specific institutional knowledge that isn't derivable from the code, and carries two deliberate overrides: one of global rule 14a, under "Fork document locations", and one of `/mnt/Games/CLAUDE.md`, under "Citation form".
+RetroArch-specific guidance on top of `~/.claude/CLAUDE.md`. Two deliberate overrides: global rule 14a (under "Fork document locations") and `/mnt/Games/CLAUDE.md` (under "Citation form").
 
-## What this is
+RetroArch is the libretro reference frontend: mostly C, ported to dozens of platforms (consoles, handhelds, mobile, web). Portability drives the coding rules below.
 
-RetroArch is the reference frontend for the libretro API. The bulk of the codebase is C (with some C++/Objective-C/Metal for platform glue), and most of it ports to dozens of platforms — desktop, consoles, handhelds, mobile, web. Portability constraints drive almost every coding decision below.
+## Build
 
-## Build system
-
-Hand-rolled `qb` shell script (`./configure` -> `qb/qb.*.sh`) produces `config.h` and `config.mk`, consumed by GNU Make. **No autoconf, no CMake.**
-
-```sh
-./configure                 # detects libs; --help for flags; generates config.h, config.mk
-make -j4                    # builds ./retroarch
-make V=1 DEBUG=1            # verbose / -O0 -g / separate obj-unix/debug/ tree
-```
-
-Per-platform Makefiles live in the repo root: `Makefile.<platform>` (`Makefile.win`, `Makefile.ctr`, `Makefile.libnx`, `Makefile.ps2`, `Makefile.emscripten`, `Makefile.apple`, ...). All but the most exotic ones `include Makefile.common` (the `HAVE_*` conditionals that form the actual source list).
-
-`Makefile.local` is a per-developer override `-include`d by the main Makefile — use it for personal `CFLAGS`, never commit it.
+`./configure` (hand-rolled `qb/` scripts → `config.h`, `config.mk`; no autoconf or CMake), then `make -j4` (never `-j$(nproc)`: RAM is short). `make V=1 DEBUG=1` for a verbose `-O0 -g` build. Platform Makefiles are `Makefile.<platform>`; most include `Makefile.common`, whose `HAVE_*` conditionals form the source list. `Makefile.local` is a personal override; never commit it.
 
 Adding or renaming a source file needs a griffin step, and the macOS bundle, ANGLE and Qt builds have their own switches: read `docs/private/codebase-guide.md` § Build variants first.
 
 ## Tests
 
-No integration-level test runner. What exists:
+No integration test runner. What exists:
 
-- **libretro-common unit tests** — `cd libretro-common && make -f Makefile.test` (needs `libcheck`; builds with ASan+UBSan+gcov). Covers stdstring, hash, queues, lists, utils. Add new tests under `libretro-common/test/<area>/` and wire into `libretro-common/Makefile.test`.
-- **Replay-based input tests** — `tests-other/*.ratst` are JSON action recordings replayed by RetroArch itself (verbose log compared against expectation). Not wired into a CI target here; see the `HAVE_TEST_DRIVERS` block in `Makefile.common` for the build flag (gates `test_joypad.o` + `test_input.o`).
-- **Manual** — runtime issues: run with `-v` and reproduce.
+- **libretro-common unit tests**: `cd libretro-common && make -f Makefile.test` (needs `libcheck`; ASan+UBSan+gcov). New tests go under `libretro-common/test/<area>/`, wired into `libretro-common/Makefile.test`.
+- **Replay input tests**: `tests-other/*.ratst`, replayed by RetroArch itself; build flag in the `HAVE_TEST_DRIVERS` block of `Makefile.common`. Not wired into CI here.
+- **Manual**: run with `-v` and reproduce.
 
-Applying `~/.claude/standards/testing.md` §1 (test first) here: for libretro-common bugs, write the failing libcheck test under `libretro-common/test/<area>/` first; for runtime/input bugs, check whether a `.ratst` replay can capture the symptom before patching.
+Test first (`testing.md` §1) here means: a failing libcheck test for a libretro-common bug; for a runtime or input bug, try a `.ratst` replay before patching.
 
 ## Architecture
-Driver pattern, singleton state, main loop, configuration (the full file set a new setting needs), menu and tasks: `docs/private/codebase-guide.md` § Architecture. Read it before adding a driver, a setting or a task, or touching shared state.
 
-### libretro-common and deps/
-Both are **vendored**. `libretro-common/` mirrors github.com/libretro/libretro-common (same code shipped with cores); `deps/` holds 7zip, glslang, miniz, rcheevos, stb, etc. Don't make local-only changes — patch upstream and re-vendor, or the next sync clobbers the change. The libretro API itself: `libretro-common/include/libretro.h`.
+Driver pattern, singleton state, main loop, the file set a new setting needs, menu and tasks: `docs/private/codebase-guide.md` § Architecture. Read it before adding a driver, setting or task, or touching shared state.
+
+`libretro-common/` and `deps/` are **vendored**: no local-only changes. Patch upstream and re-vendor, or the next sync clobbers it. The libretro API: `libretro-common/include/libretro.h`.
 
 ## Coding rules (non-obvious)
 
-From `CODING-GUIDELINES`, `CONTRIBUTING.md`, and the C89/console-portability constraints. Compilers don't always catch violations.
+From `CODING-GUIDELINES`, `CONTRIBUTING.md` and console constraints; compilers don't catch all of them.
 
-- **C89 + ISO C++ compatible.** No declaration-after-statement, no `for (int i = ...)`, no VLAs, no `//`-only comments — these break Xbox 360 / older MSVC builds. Declare variables at the top of a function or block. (This is a deliberate exception to `~/.claude/standards/coding.md` §1.5's current-idioms rule: don't reach for current C idioms here even though they'd compile on most targets.)
-- **Allman braces.** No braces for single-statement blocks (unless the body is a multi-line macro).
-- `for (;;)` over `while (true)`.
-- **Avoid one-line getter/setter functions.** Read/write the struct field directly. Function-call overhead is real on PSP/3DS/Wii.
-- **Sort struct members by alignment** (`long double` -> `double` -> `int64_t` -> pointer -> `size_t` -> `int` -> `int16_t` -> `char` -> `bool`). Interleave pointer + matching `_len` (cache-locality + readability).
-- **Stack is small** on consoles (down to 128KB). Don't put `char path[PATH_MAX_LENGTH]` arrays as locals in deep call stacks; prefer the caller's buffer or a single allocation.
-- `-Wall -Wsign-compare` clean. Build with `MISSING_DECLS=1` for `-Werror=missing-declarations`.
-- Every new feature should be gated by a `HAVE_*` macro from `config.h` so it can be toggled off for size-constrained targets.
-- Update copyright headers in any file you substantially modify; add yourself to `AUTHORS.h` for significant contributions.
+- **C89 + ISO C++ compatible**: no declaration after a statement, no `for (int i = ...)`, no VLAs, no `//`-only comments (they break Xbox 360 / old MSVC). Declare at the top of a block. A deliberate exception to `coding.md` §1.5's current-idioms rule.
+- **Allman braces**; no braces around a single statement unless it is a multi-line macro. `for (;;)`, not `while (true)`.
+- **No one-line getters/setters**: use the field. Call overhead matters on PSP/3DS/Wii.
+- **Sort struct members by alignment** (`long double`, `double`, `int64_t`, pointer, `size_t`, `int`, `int16_t`, `char`, `bool`); keep a pointer next to its `_len`.
+- **Small stacks** (down to 128 KB): no `char path[PATH_MAX_LENGTH]` locals deep in call chains; use the caller's buffer or one allocation.
+- `-Wall -Wsign-compare` clean; `MISSING_DECLS=1` gives `-Werror=missing-declarations`.
+- Gate each new feature behind a `HAVE_*` macro from `config.h`.
+- Update copyright headers in a file you substantially modify; add yourself to `AUTHORS.h` for significant work.
 
 ## Versioning & release notes
 
-- Version bumps and the lockstep file set: `docs/private/codebase-guide.md` § Versioning & release notes.
-- User-visible changes go to `CHANGES.md` under `# Future` until release.
-- Fork-only audit/refactor work goes to `docs/private/ROADMAP.md`, **not** `CHANGES.md` — `CHANGES.md` is user-visible, the private ROADMAP is engineering-internal.
+- Version bumps and their lockstep files: `docs/private/codebase-guide.md` § Versioning & release notes.
+- User-visible changes: `CHANGES.md` under `# Future`.
+- Fork-only audit/refactor work: `docs/private/ROADMAP.md`, never `CHANGES.md`.
 
 ## Fork document locations (override of global rule 14a)
 
-**Fork specs, design documents and ADRs live at `docs/private/specs/YYYY-MM-DD-<slug>.md`** — not at `docs/specs/<ID>-<topic>.md`, and not at `docs/design.md`. **Build plans live at `docs/private/plans/YYYY-MM-DD-<slug>.md`**, not at `docs/plans/<ID>-<topic>.md`, including a plan `write-spec --plan` produces. This overrides global rule 14a's fixed locations, using the mechanism `~/.claude/CLAUDE.md` § The foundation grants a per-project `CLAUDE.md`. A session following it says which it followed, as that section requires.
+- Specs, design documents and ADRs: `docs/private/specs/YYYY-MM-DD-<slug>.md`.
+- Build plans, including `write-spec --plan` output: `docs/private/plans/YYYY-MM-DD-<slug>.md`.
+- Review loop logs: `docs/private/reviews/YYYY-MM-DD-<slug>-loop-log.md` (`…-plan-loop-log.md` for a plan). The roadmap id goes in the title line.
 
-Design documents are named here deliberately: that directory already holds `-design.md` files, so an override naming specs alone would have left them claiming an authority that did not cover them.
-
-Two fork-specific reasons:
-
-- This is a downstream fork of a tree we do not own and re-sync from. Every fork-authored document lives under `docs/private/` so a re-vendor never collides with upstream — and a top-level `docs/specs/`, `docs/plans/` or `docs/reviews/` is exactly such a collision.
-- The existing specs are named by date, and the roadmap and the fork's audit docs cite them by those names. The roadmap now carries ids (`docs/private/standards/documentation-standard.md` §2), but renaming the specs to `<ID>-<topic>` would break every existing citation, so new specs keep the date form for one naming scheme per directory.
-
-**Review loop logs live at `docs/private/reviews/YYYY-MM-DD-<slug>-loop-log.md`** for a spec and `…-plan-loop-log.md` for a plan, not under `docs/reviews/`. The roadmap id goes in the document's title line, since the filename carries the date. `write-spec` reads this declared override for the spec, the plan and both loop logs, and is still how specs and plans are written. The override reaches **locations and filenames** only. Rule 14's gate, its trigger, its cap and its records are not touched, and `docs/private/standards/README.md` § Precedence states that nothing in this directory displaces a global rule.
+Not `docs/specs/`, `docs/plans/`, `docs/reviews/` or `docs/design.md`. Why: this fork re-syncs a tree we don't own, so every fork document lives under `docs/private/` to avoid upstream collisions; and existing citations use the date names. `write-spec` reads this override and is still how specs and plans are written. It changes locations and filenames only: rule 14's gate, trigger, cap and records are untouched, and `docs/private/standards/README.md` § Precedence says nothing here displaces a global rule. A session following it says so.
 
 ## Citation form (override of `/mnt/Games/CLAUDE.md`)
 
-`/mnt/Games/CLAUDE.md` § Writing and Editing Documents binds here: no counts, line numbers or sizes. This deeper file narrows it in two places, by the global rule that the deeper `CLAUDE.md` wins where two conflict:
+New text uses names, not counts, line numbers or sizes, with two exceptions:
 
-- A structured datum in a table cell is a field, not prose. The `Sites` count in the ROADMAP's bundle table stays.
-- A dated record may cite line numbers, and keeps the ones it has: a closed roadmap entry, a commit body, a review loop log. It is written once and never revised, so a line number in it stays true of its date, and rewriting it damages the record.
+- A structured datum in a table cell, such as the `Sites` count in the ROADMAP's bundle table.
+- A dated record written once (a closed roadmap entry, a commit body, a review loop log) keeps its line numbers: they stay true of its date.
 
-Every other new text follows the parent rule: names, not counts, line numbers or sizes.
+## Fork workflow
 
-## Fork workflow (private)
+Two local branches, plus upstream-PR branches:
 
-This checkout is a libretro/RetroArch fork carrying ongoing audit + refactor work. The fork is operated under a two-branch model that the upstream tree does not mirror:
+- **`local/audit-2026-04`** (this checkout): roadmap and docs — `docs/private/ROADMAP.md`, `AUDIT-POLICY.md`, `specs/`, `plans/`, `audit/`. Review and audit fold-in commits land here.
+- **`local/fixes-2026-09`**: source fixes, worktree `/mnt/Games/Scripts/Linux/ra-fixes` (recreate with `git worktree add /mnt/Games/Scripts/Linux/ra-fixes local/fixes-2026-09`, never under `/tmp`). Fix bundles commit here; builds run here.
+- **`pr/*`**: cut from upstream `master`, worktree `/mnt/Games/Scripts/Linux/ra-pr`, pushed only to open upstream PRs; libretro's CI checks them.
 
-- **`local/audit-2026-04`** — roadmap + docs branch. `docs/private/ROADMAP.md`, `docs/private/AUDIT-POLICY.md`, `docs/private/specs/`, `docs/private/plans/`, and `docs/private/audit/` live here. All cold-eyes / indie-review / audit-fold-in commits land on this branch.
-- **`local/fixes-2026-09`** — source-fix branch. Its worktree is `/mnt/Games/Scripts/Linux/ra-fixes`; if `git worktree list` does not show it, create it with `git worktree add /mnt/Games/Scripts/Linux/ra-fixes local/fixes-2026-09`. Never under `/tmp`, which is RAM on this machine. cppcheck / clang-tidy / clazy fix bundles commit here. Build verification (`make -j4 retroarch`; RAM is short, so never `-j$(nproc)`) runs from this worktree.
-- **`pr/*`** — upstream-PR branches, worktree `/mnt/Games/Scripts/Linux/ra-pr`. They are cut from upstream `master` and pushed only to open upstream PRs. Their pipeline is libretro's GitHub CI, not ours to mirror.
+**Push gate.** `local-CI.sh` runs from the ra-fixes pre-push hook on every push from that worktree. Pushes from the docs branch or `ra-pr` report "NO LOCAL GATE"; that is expected. Fork GitHub workflows mostly trigger on `master` only; run one on a `local/*` branch with `gh workflow run <file> --ref <branch>` (a workflow missing from the default branch returns HTTP 404). The worktrees share one git config: never set `ants.gate.command` repo-wide.
 
-**The push gate.** `local-CI.sh` on `local/fixes-2026-09`, run by that worktree's pre-push hook, checks every push from it. GitHub Actions is on for the fork. Most workflows trigger on `master` only, so on `local/*` they run only by hand (`gh workflow run <file> --ref <branch>`); a workflow not on the fork's default branch refuses with HTTP 404, such as Linux-network-clients. A push from the docs branch or from `ra-pr` reports "NO LOCAL GATE", and that is expected: docs pushes are documentation-only, and `pr/*` code is checked by libretro's CI on the PR. The three worktrees share one git config, so never set `ants.gate.command` repo-wide.
+**Never commit to a branch while its push is gating**: the hook aborts if the branch moved, wasting the whole run.
 
-**The website dashboard watches one branch by name.** Its RetroArch Builds row reads `local/fixes-2026-09` only: the `pushBranch` field in the ants-projects-hub-website repository's `src/projects.json`, set 2026-11-11 at the user's request. The fork's `master` and `pr/*` are libretro's and are not watched. If the fixes branch is renamed or replaced, message the `ants-projects-hub-website` session the new name, or the row stops seeing our pushes.
+**Website dashboard** watches `local/fixes-2026-09` by name (`pushBranch` in the ants-projects-hub-website repo's `src/projects.json`). If that branch is renamed or replaced, tell the `ants-projects-hub-website` session.
 
-Bundle commits cross-reference each other by SHA in `docs/private/ROADMAP.md`. When asked to "fold in" or "log a bundle", write it through `roadmap_log` on the audit branch — the roadmap store is the source of truth and the file is rendered from it; when asked to fix a finding, switch to the fixes-branch worktree.
+**Roadmap.** "Fold in" or "log a bundle" means `roadmap_log` on the audit branch: the store is the source of truth and the file is rendered from it. Bundle commits cross-reference each other by SHA there. Fixing a finding means the ra-fixes worktree.
 
-Before fixing a finding, fetch `upstream` and check `upstream/master` for a fix of the same defect. The fork lags upstream, and some upstream fixes are our own merged PRs. Where upstream has one, carry it with `git cherry-pick -x` rather than writing a second. Nothing checks this; the commit body names the upstream commit carried.
+**Before fixing a finding**, fetch `upstream` and look for the same fix on `upstream/master` (some are our merged PRs). Carry it with `git cherry-pick -x` and name the upstream commit in the body.
 
-**Never commit to a branch while its push is gating.** The pre-push hook gates the commit it saw at the start. If the branch has moved by the end, it aborts the push, because git would send a commit nothing checked. A mid-gate commit throws away the whole local-CI run. Commit before `git push`, or after it returns.
-
-`docs/private/audit/aggregate.py` is the fork's local audit-aggregator that drives `last_audit_summary` / `audit_run` MCP integrations; `.cppcheck-suppress.txt` at repo root holds the cppcheck inline-suppression set the aggregator respects. See `docs/private/AUDIT-POLICY.md` for the false-positive-pattern +
-suppression contract.
+**Audit tooling.** `docs/private/audit/aggregate.py` drives `last_audit_summary` / `audit_run`; `.cppcheck-suppress.txt` holds the suppressions it respects; the false-positive contract is in `docs/private/AUDIT-POLICY.md`.
