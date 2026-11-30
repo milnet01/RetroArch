@@ -1,6 +1,6 @@
 <!-- ants-roadmap-format: 1 -->
 <!-- Generated from the Ants Terminal roadmap store. Edit it with roadmap_log; hand edits are discarded by the next write. -->
-<!-- ants-roadmap-id-high-water: RETR=81 RETR#S=160 -->
+<!-- ants-roadmap-id-high-water: RETR=82 RETR#S=160 -->
 
 # RetroArch Fork — Roadmap
 
@@ -3366,6 +3366,32 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   **Layman:** A sound-file test started failing after a system update to the ffmpeg tool, so every push is blocked until it's sorted.
   Kind: investigate.
   Source: gate-failure-2026-11-30.
+
+- 🚧 [RETR-0082] **FIX — A background menu rebuild still moves the cursor on History, Delete Backup and dropdown lists.**
+  User asked (2026-11-30) that no menu have RETR-0065/0079's jump.
+  Sweep on the merged tree (7d9dcdbd37): ra-cursor/refresh-walk.py
+  walks every "..." submenu four levels deep from each tab, forces a
+  rebuild (refresh.gdb: a breakpoint on command_version sets
+  ENTRIES_NEED_REFRESH, so a VERSION command forces one) and compares
+  the cursor. 93 lists: 0 jumps. A code survey named the rest; tested
+  by hand (ra-cursor/refresh-cases.sh): History jumps to 0 (with or
+  without a game running: history_needs_navigation_clear), Delete
+  Backup jumps to 0 (unconditional NEED_NAVIGATION_CLEAR; a core backup
+  finishing rebuilds it, so Update Installed Cores triggers it), a
+  dropdown returns to its ticked entry. Not reached (empty in the
+  harness): Music, Playlist Thumbnails Updater, disc and CPU lists.
+  Fix, one place for every list: generic_menu_entry_action's refresh
+  consumer, on a frame with no key (MENU_ACTION_NOOP), puts the cursor
+  back when the rebuilt list has the same count and the same entry
+  (path) at that row; otherwise the list's own choice stands.
+  2026-11-30: built as 56d45bd161 on local/fixes-2026-09, on top of
+  the weekly upstream merge 7d9dcdbd37 (f21d76e5af, 334 commits; level
+  with upstream). Red/green: 7d9dcdbd37 fails Delete Backup 2->0,
+  dropdown 3->1, History 2->0; 56d45bd161 passes all three and both
+  controls; walk 93 lists 0 jumps; regress.sh 4/4. Push gating.
+  **Layman:** Some menus still threw the cursor back to the top (or to the ticked option) when something finished in the background; now every menu keeps its place.
+  Kind: fix.
+  Source: user-request-2026-11-30.
 
 ### 📝 Cold-eyes 2026-07-04
 
