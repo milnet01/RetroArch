@@ -564,7 +564,40 @@ mkdir -p "$CPU_SHIM"
 printf '#!/bin/sh\necho "${LOCAL_CI_NPROC:-%s}"\n' "$JOBS" >"$CPU_SHIM/nproc"
 printf '#!/bin/sh\ncase "$1" in _NPROCESSORS_ONLN|_NPROCESSORS_CONF) echo "${LOCAL_CI_NPROC:-%s}" ;;\n*) exec /usr/bin/getconf "$@" ;; esac\n' \
     "$JOBS" >"$CPU_SHIM/getconf"
-chmod +x "$CPU_SHIM/nproc" "$CPU_SHIM/getconf"
+# xvfb-run kills its Xvfb on exit without waiting for it, so a step running
+# `xvfb-run -n 99` back to back can start while the last server still holds
+# the display: "Xvfb failed to start" on a busy machine (RETR-0083). This
+# waits, up to 10 s, for that server to exit, and on a failure prints the
+# Xvfb errors xvfb-run would discard.
+cat >"$CPU_SHIM/xvfb-run" <<'XVFB'
+#!/bin/sh
+n=99 want= err=
+for a in "$@"; do
+    if [ -n "$want" ]; then [ "$want" = n ] && n=$a; want=; continue; fi
+    case "$a" in
+        -n|--server-num) want=n ;;
+        -e|--error-file) want=x err=given ;;
+        -f|-p|-s|-w|--auth-file|--xauth-protocol|--server-args|--wait) want=x ;;
+        --server-num=*) n=${a#*=} ;;
+        -n[0-9]*) n=${a#-n} ;;
+        -*) ;;
+        *) break ;;
+    esac
+done
+i=0
+while [ "$i" -lt 100 ] && [ -e "/tmp/.X$n-lock" ] \
+    && kill -0 "$(tr -d ' ' <"/tmp/.X$n-lock")" 2>/dev/null; do
+    sleep 0.1; i=$((i + 1))
+done
+[ "$i" -gt 0 ] && echo "xvfb-run (local-CI): waited ${i}x0.1s for display :$n to close" >&2
+[ -n "$err" ] && exec /usr/bin/xvfb-run "$@"
+err=$(mktemp)
+/usr/bin/xvfb-run -e "$err" "$@"; rc=$?
+[ "$rc" -ne 0 ] && [ -s "$err" ] && sed 's/^/xvfb-run (local-CI) Xvfb: /' "$err" >&2
+rm -f "$err"
+exit "$rc"
+XVFB
+chmod +x "$CPU_SHIM/nproc" "$CPU_SHIM/getconf" "$CPU_SHIM/xvfb-run"
 
 # Windows programs run on the Windows machine, not under Wine here: Wine
 # loads this shared desktop (RETR-0077). For the native workflow steps,
@@ -1006,10 +1039,11 @@ act_image() {
         "RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y$keep && apt-get clean" \
         'RUN ! command -v i686-w64-mingw32-gcc' \
         'RUN echo leak:libLLVM >/etc/local-ci-lsan.supp' \
+        'RUN echo race:ui_companion_driver_log_active >/etc/local-ci-tsan.supp' \
         "RUN git config --system --add safe.directory '*'" \
-        'COPY nproc getconf /usr/local/bin/' >"$CPU_SHIM/Containerfile"
+        'COPY nproc getconf xvfb-run /usr/local/bin/' >"$CPU_SHIM/Containerfile"
     ACT_RUN_IMAGE="localhost/local-ci-act:$(cat "$CPU_SHIM"/Containerfile "$CPU_SHIM"/nproc \
-        "$CPU_SHIM"/getconf | sha256sum | cut -c1-12)"
+        "$CPU_SHIM"/getconf "$CPU_SHIM"/xvfb-run | sha256sum | cut -c1-12)"
     if [ "$DO_PULL" -eq 0 ] && podman image exists "$ACT_RUN_IMAGE"; then return 0; fi
     if [ "$DO_PULL" -eq 1 ] || ! podman image exists "docker.io/$ACT_IMAGE"; then
         podman pull "docker.io/$ACT_IMAGE" || return 1
@@ -1047,6 +1081,10 @@ act_image() {
 # file or directory") and takes the job's other legs with it.
 # LSAN_OPTIONS: only stacks through libLLVM are suppressed; a step setting its
 # own LSAN_OPTIONS replaces this.
+# TSAN_OPTIONS: only races through ui_companion_driver_log_active, upstream's
+# race between the Qt companion's start-up and an early log line from a task
+# thread (RETR-0083). The image has Qt for other workflows; GitHub's runner
+# for these jobs does not, so upstream's build has no companion to race.
 # --cache-server-external-url: act tells a job to reach its cache server at
 # this machine's LAN address, which under rootless podman's pasta network is
 # the container's own copy of that address, so every actions/cache restore and
@@ -1080,6 +1118,7 @@ job_act() {
         --cache-server-port "$port" \
         --cache-server-external-url "http://host.containers.internal:$port" \
         --env LSAN_OPTIONS=suppressions=/etc/local-ci-lsan.supp \
+        --env TSAN_OPTIONS=suppressions=/etc/local-ci-tsan.supp \
         --env CCACHE_MAXSIZE=8G --env CCACHE_BASEDIR="$ACT_SRC" --env CCACHE_NOHASHDIR=1 \
         ${ACT_NPROC:+--env LOCAL_CI_NPROC="$ACT_NPROC"} \
         --pull=false --rm --container-daemon-socket - --concurrent-jobs 1 \
