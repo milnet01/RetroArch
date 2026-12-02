@@ -34,6 +34,7 @@ extern "C" {
 #include "../../menu/menu_cbs.h"
 #include "../../gfx/video_shader_parse.h"
 #include "../../configuration.h"
+#include "../companion/companion_core.h"
 
 #ifndef CXX_BUILD
 }
@@ -47,6 +48,7 @@ class QKeyEvent;
 class QLabel;
 class QLayout;
 class QPaintEvent;
+class QAction;
 class QResizeEvent;
 class QMoveEvent;
 class QShowEvent;
@@ -57,7 +59,6 @@ class QDoubleSpinBox;
  * member) parse cleanly when HAVE_MENU is not defined. The full
  * declarations below are gated; all use sites in ui_qt.cpp are
  * already gated as well. */
-class ShaderPass;
 class ShaderParamsDialog;
 
 /* A monochrome XMB asset tinted to the theme's text colour, as the
@@ -825,7 +826,8 @@ public slots:
    void onDefaultClicked();
    void onKeyClearClicked();
    void onSettingsClicked();
-   void onManageClicked();
+   void onActionsAboutToShow();
+   void onActionTriggered(QAction *action);
 protected:
    void hideEvent(QHideEvent *event);
    void changeEvent(QEvent *event);
@@ -871,17 +873,23 @@ signals:
    void resized(QSize size);
 public slots:
    void reload();
+   void syncOptions();
 private slots:
    void clearLayout();
    void buildLayout();
-   void onSaveGameSpecificOptions();
-   void onSaveFolderSpecificOptions();
    void onCoreOptionComboBoxCurrentIndexChanged(int index);
    void onCoreOptionResetClicked();
-   void onCoreOptionResetAllClicked();
+   void onCategoryToggled(bool on);
+   void onActionsAboutToShow();
+   void onActionTriggered(QAction *action);
 private:
+   void addOptionRow(QFormLayout *form, const companion_option_row_t *row);
    QPointer<QVBoxLayout> m_layout;
    QPointer<QScrollArea> m_scrollArea;
+   QPointer<QLabel> m_optionsFile;
+   QPointer<QLabel> m_overrideFile;
+   QStringList m_expanded;
+   unsigned m_serial;
 protected:
    void closeEvent(QCloseEvent *event);
    void showEvent(QShowEvent *event);
@@ -902,16 +910,6 @@ protected:
  * no translation unit defines (a Qt build with no OpenGL/Vulkan dev
  * packages - the CI Qt companion job - failed to link this way). */
 #if defined(HAVE_MENU) && (defined(HAVE_CG) || defined(HAVE_GLSL) || defined(HAVE_SLANG) || defined(HAVE_HLSL))
-
-class ShaderPass
-{
-public:
-   ShaderPass(struct video_shader_pass *passToCopy = NULL);
-   ShaderPass(const ShaderPass &other);
-   ~ShaderPass();
-   ShaderPass& operator=(const ShaderPass &other);
-   struct video_shader_pass *pass;
-};
 
 class ShaderParamsDialog : public QDialog
 {
@@ -941,33 +939,19 @@ private slots:
    void onShaderRemoveAllPassesClicked();
    void onShaderRemovePassClicked();
    void onShaderResetParameter(QString parameter);
-   void onShaderLoadPresetClicked();
+   void onShaderLoadPresetTriggered(QAction *action);
    void onShaderAddPassClicked();
-   void onShaderSavePresetAsClicked();
-   void onShaderSaveCorePresetClicked();
-   void onShaderSaveParentPresetClicked();
-   void onShaderSaveGamePresetClicked();
-   void onShaderSaveGlobalPresetClicked();
-   void onShaderRemoveCorePresetClicked();
-   void onShaderRemoveParentPresetClicked();
-   void onShaderRemoveGamePresetClicked();
-   void onShaderRemoveGlobalPresetClicked();
    void onShaderApplyClicked();
-   void updateRemovePresetButtonsState();
+   void onActionsAboutToShow();
+   void onActionTriggered(QAction *action);
    void clearLayout();
    void buildLayout();
 private:
-   QString getFilterLabel(unsigned filter);
    void addShaderParam(struct video_shader_parameter *param, QFormLayout *form);
    void getShaders(struct video_shader **menu_shader, struct video_shader **video_shader);
-   void operateShaderPreset(bool save, const char *path, unsigned action_type);
 
    QPointer<QVBoxLayout> m_layout;
    QPointer<QScrollArea> m_scrollArea;
-   QAction *removeGlobalPresetAction;
-   QAction *removeCorePresetAction;
-   QAction *removeParentPresetAction;
-   QAction *removeGamePresetAction;
 protected:
    void closeEvent(QCloseEvent *event);
    void showEvent(QShowEvent *event);

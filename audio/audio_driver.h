@@ -55,7 +55,56 @@
 
 #include "audio_defines.h"
 #include "audio_upmix.h"
-#include "audio_binaural.h"
+#include "audio_upmix.h"
+
+/* A layout of speakers rendered to two ears. For headphones on a
+ * stereo device: the stereo mix goes through the upmix to a 5.1 or
+ * 7.1 of virtual speakers, and this renders each speaker to both ears
+ * as a head would hear it from that direction, so the rear pair is
+ * behind the listener rather than inside the head.
+ *
+ * The model is deliberately small and stated rather than measured: no
+ * HRTF set, so no dependency and no per-listener data. For a speaker
+ * at azimuth a (0 ahead, positive to the right), the near ear gets
+ * the signal as it is and the far ear gets it later - the head's
+ * width at the speed of sound, up to about 0.65 ms - quieter, and
+ * through a one-pole low-pass, as the head shadows it; a speaker
+ * behind the listener is low-passed to both ears a little, which is
+ * what the pinna does to sound from behind and is most of the cue
+ * that it is behind. The centre and the LFE go to both ears alike.
+ * The far-ear delay is a whole number of samples at the rate, so
+ * there is no fractional delay and no phase trouble; the rear
+ * low-pass is a one-pole. Everything is a few multiplies per speaker
+ * per frame.
+ *
+ * What it does and does not do: sources widen and the rears move
+ * behind, the mix's timbre is barely touched, and it is the same for
+ * every listener - a measured HRTF individualises and localises
+ * better, at the cost of convolution and data. This is the mild,
+ * cheap, always-safe version. */
+
+#define AUDIO_BINAURAL_MAX_DELAY 64   /* samples; 0.65 ms at 96 kHz */
+
+typedef struct audio_binaural_speaker
+{
+   int   slot;             /* the speaker's slot in the input frame */
+   float gain_l, gain_r;   /* level to each ear */
+   int   delay_l, delay_r; /* samples of delay to each ear */
+   float lp_l, lp_r;       /* one-pole coefficient to each ear; 1 = none */
+   float lp_state_l, lp_state_r;
+} audio_binaural_speaker_t;
+
+typedef struct audio_binaural
+{
+   uint32_t layout;
+   unsigned channels;
+   unsigned nspeakers;
+   float    gain;          /* the render's overall level */
+   audio_binaural_speaker_t speakers[8];
+   /* One delay line per input channel, ring of MAX_DELAY. */
+   float    delay[8][AUDIO_BINAURAL_MAX_DELAY];
+   unsigned at;
+} audio_binaural_t;
 #include "audio_pipeline_layout.h"
 
 #define AUDIO_BUFFER_FREE_SAMPLES_COUNT (8 * 1024)
@@ -376,7 +425,6 @@ typedef struct audio_driver
     * without the estimate, as before.
     */
    size_t (*frames_consumed)(void *data);
-
 
    /* Optional. Periods the device played silence for want of audio
     * since init: the callback found less than one period in the
@@ -1270,16 +1318,6 @@ void audio_driver_set_nonblock_state(bool nonblock);
 void audio_driver_pause_fade(bool paused);
 
 /**
- * audio_driver_core_silenced:
- *
- * True between the pause tail and the resume ramp, while the frontend has
- * deliberately ended the core's audio. Lets a caller that would ramp out for
- * its own reasons - a state load - leave an already-down stream alone rather
- * than bring it back up on the way out.
- **/
-bool audio_driver_core_silenced(void);
-
-/**
  * audio_driver_jump_fade_begin:
  * audio_driver_jump_fade_end:
  * @ramped : what _begin returned.
@@ -1315,47 +1353,8 @@ void audio_driver_pipeline_consumer_exit(void);
 
 #ifdef HAVE_THREADS
 struct audio_pipeline_stretch;
-/* Main producer thread, without worker locks held. Prepare on an empty source
- * ring with no pending device output; replacement starts a new DSP epoch.
- * Prepared sessions are consumed by the audio callback. The caller supplies
- * source-ordered controls; normal callbacks do not declare EOF.
- * Failure preserves an existing session. Release explicitly cancels retained
- * output/history. Both transactions park and restore the real wrapper.
- * Empty-ring format renegotiation rebuilds the session; allocation failure
- * releases it while preserving the new native ring format. */
-bool audio_driver_pipeline_transport_prepare(unsigned rate, uint32_t search_channels);
 
-/* Prepare and seed current runloop tempo/cutoff in one parked transaction.
- * Empty source/no pending device output required. Failure preserves the old
- * transport and metadata; unsupported speed is rejected before allocation.
- * Explicit startup API: does not register an automatic update caller. */
-bool audio_driver_pipeline_transport_prepare_runloop(unsigned rate,
-      uint32_t search_channels, bool lowpass);
-
-/* Opt in to producer updates before the first publish of each frame.
- * Unsupported speed cancels retained DSP/device output and returns to the
- * legacy pipeline while retaining transport storage. Supported speed resumes
- * after queued source and pending device output drain; no forced source drop
- * or allocation on recovery. Metadata pressure drops that publish and retries
- * at the next one. Same preparation preconditions. */
-bool audio_driver_pipeline_transport_start_runloop(unsigned rate,
-      uint32_t search_channels, bool lowpass);
 void audio_driver_pipeline_transport_release(void);
-/* Main source producer only, before publishing the affected audio. Tempo is
- * source frames/output frame in Q16, 0.25..32 when active (ignored when inactive).
- * cutoff is core-rate Hz, or zero to disable filtering. Preserve the current
- * source layout; publish layout changes before this call at the same boundary.
- * A missing session, invalid tempo or full queue returns false without changing
- * the request. Retry before publishing affected audio. No mode activation. */
-bool audio_driver_pipeline_transport_request(uint32_t tempo_q16,
-      bool active, bool reset, uint32_t cutoff);
-
-/* Same transaction, with optional speed-linked low-pass coloration.
- * The cutoff uses the prepared core rate and requested Q16 speed; unity
- * and slow motion are dry. Filtering is independent of active (WSOLA).
- * On failure retry before publishing source. */
-bool audio_driver_pipeline_transport_request_speed(uint32_t tempo_q16,
-      bool active, bool reset, bool lowpass);
 
 /* Producer-only, before publishing the next source block. Compose current
  * runloop slow motion and the last frame's fast-forward estimate, respecting
@@ -1363,12 +1362,6 @@ bool audio_driver_pipeline_transport_request_speed(uint32_t tempo_q16,
  * unsupported speeds (outside 0.25..32) without changing queued controls.
  * Does not prepare a transport or select a fallback on failure. */
 bool audio_driver_pipeline_transport_request_runloop(bool reset, bool lowpass);
-/* Consumer thread, or main thread with the wrapper parked; no worker locks
- * held. Cancel owned transport/device output and reset DSP history, skipping
- * exactly frames of queued native source. Zero preserves queued source.
- * Invalid/oversized requests leave state untouched. Notify the producer when
- * source space is released. This does not acknowledge a device underrun. */
-bool audio_driver_pipeline_transport_discard(size_t frames);
 /* Consumer-only bounded pass for a pitch-preserving transport session. Stage
  * must own this driver's native ring/metadata and separate output storage;
  * serial is caller-owned, initially zero. The caller owns source waits,
@@ -1392,16 +1385,6 @@ bool audio_driver_pipeline_transport_step(struct audio_pipeline_stretch *stage,
  **/
 void audio_driver_pipeline_wake(void);
 
-/**
- * audio_driver_state_lock:
- * audio_driver_state_unlock:
- *
- * Brackets a pass over the DSP filter, the record tap and the device;
- * a mutex only where the atomics have no pointer operations. Cheap and
- * safe to call before the audio driver is up.
- **/
-void audio_driver_state_lock(void);
-void audio_driver_state_unlock(void);
 struct record_audio_tap;
 int audio_driver_record_tap_install(struct record_audio_tap *tap);
 bool audio_driver_record_tap_remove(struct record_audio_tap *tap);
@@ -1483,15 +1466,10 @@ void audio_driver_frame_is_reverse(void);
 
 void audio_set_float(enum audio_action action, float val);
 
-float *audio_get_float_ptr(enum audio_action action);
-
 bool *audio_get_bool_ptr(enum audio_action action);
 
 #ifdef HAVE_AUDIOMIXER
 audio_mixer_stream_t *audio_driver_mixer_get_stream(unsigned i);
-
-/* Main thread, once a frame: settles the plays the mix has finished. */
-void audio_driver_mixer_reap(void);
 
 /* Main-thread transport setup: snapshot initialized mixer output format.
  * False with rate0/s16false when audio is unavailable. */
@@ -1533,7 +1511,6 @@ int64_t audio_driver_mixer_stream_byte_tell(unsigned i);
 void audio_driver_mixer_stream_set_repeat(unsigned i, bool repeat);
 void audio_driver_mixer_stream_set_paused(unsigned i, bool paused);
 
-
 /* Raise a windowed stream's resident prefix as its feeder slides the
  * window forward.  The mirror of audio_driver_mixer_stream_byte_tell. */
 void audio_driver_mixer_stream_set_avail(unsigned i, size_t avail);
@@ -1565,8 +1542,6 @@ void audio_driver_mixer_remove_stream(unsigned i);
 enum audio_mixer_state audio_driver_mixer_get_stream_state(unsigned i);
 
 const char *audio_driver_mixer_get_stream_name(unsigned i);
-
-unsigned audio_driver_mixer_get_streams_playing(void);
 
 void audio_driver_load_system_sounds(void);
 
@@ -1641,24 +1616,10 @@ extern const retro_audio_sample_t audio_driver_sample_slot[];
 size_t audio_driver_sample_batch(const int16_t *data, size_t frames);
 extern const retro_audio_sample_batch_t audio_driver_sample_batch_slot[];
 
-/**
- * audio_driver_sample_batch_float:
- *
- * Float counterpart of audio_driver_sample_batch(). Samples are interleaved
- * stereo float normalized to [-1.0, 1.0].
- *
- * @return Number of frames processed.
- **/
-size_t audio_driver_sample_batch_float(const float *data, size_t frames);
 /* Handed to a core via RETRO_ENVIRONMENT_GET_AUDIO_SAMPLE_BATCH_FLOAT. */
 extern const retro_audio_sample_batch_float_t
    audio_driver_sample_batch_float_slot[];
 
-/* The multi-channel batch entries: a frame of the layout's channels,
- * folded to stereo and passed to the classic entry of the same sample
- * format. 0 for a layout not taken. */
-size_t audio_driver_sample_batch_multi_int16(const int16_t *data, size_t frames, unsigned channels, unsigned layout);
-size_t audio_driver_sample_batch_multi_float(const float *data, size_t frames, unsigned channels, unsigned layout);
 /* Handed to a core that negotiated
  * RETRO_ENVIRONMENT_GET_AUDIO_SAMPLE_BATCH_MULTI. */
 extern const retro_audio_sample_batch_multi_int16_t

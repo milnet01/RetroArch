@@ -1156,6 +1156,9 @@ const video_window_display_t *video_driver_borrow_window_displays(
 /* windows_failed and windows_closed: the screens in the low byte, the
  * retry or restore count of the frames they went in above it */
 #define VIDEO_WINDOWS_FAILED_TAG(count) ((int)(((count) & 0x7fffffu) << 8))
+/* windows_ui_display for a desktop screen window's UI: past any
+ * display ordinal */
+#define VIDEO_WINDOWS_UI_WINDOW_KEY(w) (0x100u + (w))
 
 static void video_driver_windows_word(retro_atomic_int_t *word,
       unsigned screens, unsigned count)
@@ -1330,6 +1333,28 @@ static const video_window_layout_t *video_window_layout_of(
 bool video_driver_window_live(unsigned window, unsigned generation)
 {
    return video_window_layout_of(window, generation) != NULL;
+}
+
+bool video_driver_window_overlay_point(unsigned window,
+      unsigned generation, int x, int y, uint32_t *result)
+{
+   const video_window_layout_t *slot;
+   int w, h;
+   if (     !window
+         || window != video_driver_st.windows_ui[VIDEO_WINDOW_UI_OVERLAY].window
+         || !video_driver_overlay_on_touch_screen()
+         || !(slot = video_window_layout_of(window, generation)))
+      return false;
+   w = (int)VIDEO_SCALE_W(slot->window_dims);
+   h = (int)VIDEO_SCALE_H(slot->window_dims);
+   if (w < 2 || h < 2)
+      return false;
+   if (x < 0 || y < 0 || x >= w || y >= h)
+      *result = VIDEO_POS_PACK(-0x8000, -0x8000);
+   else
+      *result = VIDEO_POS_PACK(x * 0xfffe / (w - 1) - 0x7fff,
+            y * 0xfffe / (h - 1) - 0x7fff);
+   return true;
 }
 
 bool video_driver_translate_window_point(unsigned window,
@@ -2128,7 +2153,39 @@ bool video_driver_get_overlay_interface(
    video_st->current_video->overlay_interface(video_st->data, iface);
    return true;
 }
+
+bool video_driver_overlay_has_touch_screen(void)
+{
+#if defined(HAVE_VIDEO_WINDOWS) && defined(VIDEO_WINDOWS_PLACED)
+   /* Placement puts the overlay on a built-in touch panel's
+    * Presentation (VIDEO_WINDOW_UI_OVERLAY) */
+   return     config_get_ptr()->bools.video_windows_enable
+           && video_driver_test_all_flags(GFX_CTX_FLAGS_VIDEO_WINDOWS);
+#else
+   return false;
 #endif
+}
+#endif
+
+void video_driver_set_overlay_on_touch_screen(bool on)
+{
+#ifdef HAVE_OVERLAY
+   retro_atomic_store_release_int(&video_driver_st.overlay_touch_screen,
+         on ? 1 : 0);
+#else
+   (void)on;
+#endif
+}
+
+bool video_driver_overlay_on_touch_screen(void)
+{
+#ifdef HAVE_OVERLAY
+   return retro_atomic_load_acquire_int(
+         &video_driver_st.overlay_touch_screen) != 0;
+#else
+   return false;
+#endif
+}
 
 void *video_driver_get_ptr(void)
 {
@@ -4101,6 +4158,7 @@ void video_driver_free_internal(void)
    /* The unload above parks the pack in the cache with its textures;
     * those are this driver's, which is about to go. */
    input_overlay_video_teardown();
+   video_driver_set_overlay_on_touch_screen(false);
 #endif
 
 #ifdef HAVE_WEBMPLAYER
@@ -4442,6 +4500,7 @@ bool video_driver_set_views(struct retro_video_views *views)
    if (memcmp(&map, &video_st->views, sizeof(map)))
    {
       video_st->views = map;
+      video_st->views_gen++;
       RARCH_LOG("[Video] View map: %u views, %u screens.\n",
             map.num_views, map.num_screens);
    }
@@ -4477,12 +4536,17 @@ void video_driver_clear_views(void)
    video_driver_state_t *video_st = &video_driver_st;
    video_driver_views_set_count(video_st, 0);
    memset(&video_st->views,        0, sizeof(video_st->views));
+   memset(&video_st->views_split,  0, sizeof(video_st->views_split));
    memset(&video_st->views_core,   0, sizeof(video_st->views_core));
    memset(&video_st->views_frame,  0, sizeof(video_st->views_frame));
    memset(&video_st->views_layout, 0, sizeof(video_st->views_layout));
-   video_st->views_frame_dims = 0;
-   video_st->views_presented  = false;
-   video_st->views_fallback   = false;
+   video_st->views_frame_dims   = 0;
+   video_st->views_gen++;
+   video_st->views_snap_valid   = false;
+   video_st->views_split_valid  = false;
+   video_st->views_layout_valid = false;
+   video_st->views_presented    = false;
+   video_st->views_fallback     = false;
    video_st->headset_view     = VIDEO_HEADSET_VIEW_IMMERSIVE;
 #ifdef HAVE_VIDEO_WINDOWS
    /* The next content starts with no closes */
@@ -4791,28 +4855,90 @@ static void video_driver_views_params(settings_t *settings,
 }
 
 /* @custom_vp: the custom viewport, in the window's pixels, applies to
- * a one-screen map laid out in the window. */
+ * a one-screen map laid out in the window; @params->custom_vp then
+ * points at @custom. */
+static void video_driver_views_layout_params(settings_t *settings,
+      const video_views_map_t *map, unsigned dims, unsigned stereo_mode,
+      bool custom_vp, unsigned exclude, video_views_rect_t *custom,
+      video_views_layout_params_t *params)
+{
+   video_driver_views_params(settings, params);
+   params->map             = map;
+   params->dims            = dims;
+   params->stereo_mode     = stereo_mode;
+   params->exclude_screens = exclude;
+   if (settings->uints.video_aspect_ratio_idx == ASPECT_RATIO_CUSTOM)
+   {
+      custom->pos  = settings->video_vp_custom.pos;
+      custom->dims = settings->video_vp_custom.dims;
+      if (custom_vp && VIDEO_SCALE_W(custom->dims) && VIDEO_SCALE_H(custom->dims))
+         params->custom_vp = custom;
+   }
+}
+
 static void video_driver_views_layout(settings_t *settings,
       const video_views_map_t *map, unsigned dims, unsigned stereo_mode,
       bool custom_vp, unsigned exclude, video_views_layout_t *out)
 {
    video_views_layout_params_t params;
    video_views_rect_t custom;
-
-   video_driver_views_params(settings, &params);
-   params.map             = map;
-   params.dims            = dims;
-   params.stereo_mode     = stereo_mode;
-   params.exclude_screens = exclude;
-   if (settings->uints.video_aspect_ratio_idx == ASPECT_RATIO_CUSTOM)
-   {
-      custom.pos  = settings->video_vp_custom.pos;
-      custom.dims = settings->video_vp_custom.dims;
-      if (custom_vp && VIDEO_SCALE_W(custom.dims) && VIDEO_SCALE_H(custom.dims))
-         params.custom_vp = &custom;
-   }
-
+   video_driver_views_layout_params(settings, map, dims, stereo_mode,
+         custom_vp, exclude, &custom, &params);
    video_views_layout(&params, out);
+}
+
+/* Whether @a and @b lay out the same: the custom viewport by value. */
+static bool video_driver_views_params_same(
+      const video_views_layout_params_t *a,
+      const video_views_layout_params_t *b)
+{
+   if (     a->map             != b->map
+         || a->single_aspect   != b->single_aspect
+         || a->stretch         != b->stretch
+         || a->dims            != b->dims
+         || a->stereo_mode     != b->stereo_mode
+         || a->screen_layout   != b->screen_layout
+         || a->exclude_screens != b->exclude_screens
+         || a->rotation        != b->rotation
+         || a->swap_eyes       != b->swap_eyes
+         || a->scale_integer   != b->scale_integer)
+      return false;
+   if (!a->custom_vp || !b->custom_vp)
+      return a->custom_vp == b->custom_vp;
+   return     a->custom_vp->pos  == b->custom_vp->pos
+           && a->custom_vp->dims == b->custom_vp->dims;
+}
+
+/* App thread: the frame's layout of views_core into @out. Laid out
+ * again only when its parameters or views_core changed since
+ * views_layout was, which then takes the new one. */
+static VIDEO_NOINLINE void video_driver_views_layout_frame(
+      video_driver_state_t *video_st, settings_t *settings,
+      unsigned dims, unsigned stereo_mode, unsigned exclude,
+      video_views_layout_t *out)
+{
+   video_views_layout_params_t params;
+   video_views_rect_t custom;
+   video_driver_views_layout_params(settings, &video_st->views_core, dims,
+         stereo_mode, true, exclude, &custom, &params);
+   if (     video_st->views_layout_valid
+         && video_st->views_layout_gen == video_st->views_core_gen
+         && video_driver_views_params_same(&params,
+            &video_st->views_layout_key))
+   {
+      *out = video_st->views_layout;
+      return;
+   }
+   video_views_layout(&params, out);
+   video_st->views_layout     = *out;
+   video_st->views_layout_key = params;
+   if (params.custom_vp)
+   {
+      video_st->views_layout_custom        = custom;
+      video_st->views_layout_key.custom_vp = &video_st->views_layout_custom;
+   }
+   video_st->views_layout_gen   = video_st->views_core_gen;
+   video_st->views_layout_valid = true;
 }
 
 void video_driver_views_layout_flat(const video_views_map_t *map,
@@ -4851,11 +4977,12 @@ void video_driver_window_layout_screens(const video_windows_frame_t *frame,
 /* App thread: placement's inputs from the settings, the content and the
  * menu, and RetroArch's move asked for. @in has the frame's shown, now
  * and menu_open. */
-static void video_driver_windows_place(video_driver_state_t *video_st,
+static bool video_driver_windows_place(video_driver_state_t *video_st,
       settings_t *settings, const video_window_display_t *list,
       unsigned count, video_windows_place_in_t *in,
       video_windows_route_t *route)
 {
+   bool placed;
    runloop_state_t *runloop_st = runloop_state_get_ptr();
    bool running                =
          (runloop_st->flags & RUNLOOP_FLAG_CORE_RUNNING)
@@ -4868,8 +4995,23 @@ static void video_driver_windows_place(video_driver_state_t *video_st,
    in->menu_follows   = settings->uints.video_menu_follows;
    in->notifications  = settings->uints.video_notifications_window;
    in->num_screens    = !running ? 0
-      : video_st->views.num_views ? video_st->views.num_screens : 1;
-   in->mapless        = running && !video_st->views.num_views;
+      : video_st->views.num_views ? video_st->views.num_screens
+      : video_st->views_split.num_views ? video_st->views_split.num_screens
+      : 1;
+   in->mapless        = running && !video_st->views.num_views
+      && !video_st->views_split.num_views;
+#ifdef HAVE_OVERLAY
+   in->overlay        = settings->bools.input_overlay_touch_screen
+      && input_driver_overlay_shown();
+#else
+   in->overlay        = false;
+#endif
+#ifdef _3DS
+   /* RetroArch's own is the top screen, for good */
+   in->fixed          = true;
+#else
+   in->fixed          = false;
+#endif
    in->switching      = runloop_st->content_switching;
    in->failed_move    = 0;
 #ifdef ANDROID
@@ -4883,7 +5025,8 @@ static void video_driver_windows_place(video_driver_state_t *video_st,
          in->failed_move = android_activity_move_failed();
    }
 #endif
-   video_windows_place(&video_st->windows_host, in, route);
+   if (!(placed = video_windows_place(&video_st->windows_host, in, route)))
+      return false;
 #ifdef ANDROID
    /* An ordinal is its display's place in the list, from 1 */
    if (route->move)
@@ -4894,6 +5037,7 @@ static void video_driver_windows_place(video_driver_state_t *video_st,
    /* A redraw reuses the stored route; it must not ask again */
    route->move     = 0;
    route->move_seq = 0;
+   return placed;
 }
 
 /* App thread: the snapshot's UI targets are those this frame was laid
@@ -4910,6 +5054,15 @@ static void video_driver_windows_ui(video_driver_state_t *video_st,
    unsigned use     = 0;
    unsigned ui_dims = video_driver_get_ui_dims();
    unsigned on      = route->display ? route->display : route->menu;
+   /* A desktop screen window's, else the Presentation's, which a
+    * closed menu lays out for with none up */
+   unsigned ui_w    = route->ui_window ? route->ui_window
+      : route->display ? VIDEO_WINDOWS_PRESENTATION : 0;
+   /* Its wait's: the Presentation's display, or past any ordinal the
+    * desktop window's id */
+   unsigned key     = route->display ? route->display
+      : route->ui_window ? VIDEO_WINDOWS_UI_WINDOW_KEY(route->ui_window)
+      : 0;
    retro_time_t now = in->now;
    bool shown       = route->display && in->shown == route->display;
    bool waiting;
@@ -4920,15 +5073,27 @@ static void video_driver_windows_ui(video_driver_state_t *video_st,
    {
       if (in->menu_open)
          use |= route->ui & VIDEO_WINDOW_UI_BIT(VIDEO_WINDOW_UI_MENU);
+      use |= route->ui & VIDEO_WINDOW_UI_BIT(VIDEO_WINDOW_UI_OVERLAY);
       if (use || route->screens)
          use |= route->ui
             & VIDEO_WINDOW_UI_BIT(VIDEO_WINDOW_UI_NOTIFICATIONS);
    }
-   out->window_ui[VIDEO_WINDOWS_PRESENTATION] = use;
-   /* A Presentation on another display gets its own wait */
-   if (route->display != video_st->windows_ui_display)
+   else if (ui_w)
    {
-      video_st->windows_ui_display = route->display;
+      /* The overlay alone: a desktop window's size is its own, once it
+       * has drawn */
+      const video_window_layout_t *slot = video_driver_window_drawn(ui_w);
+      use    = route->ui & VIDEO_WINDOW_UI_BIT(VIDEO_WINDOW_UI_OVERLAY);
+      on     = 0;
+      shown  = slot != NULL;
+      client = slot ? slot->window_dims : 0;
+   }
+   if (ui_w)
+      out->window_ui[ui_w] = use;
+   /* A UI window elsewhere gets its own wait */
+   if (key != video_st->windows_ui_display)
+   {
+      video_st->windows_ui_display = key;
       video_st->windows_ui_asked   = 0;
    }
    /* 1 once shown, so a later loss falls back at once */
@@ -4966,10 +5131,15 @@ static void video_driver_windows_ui(video_driver_state_t *video_st,
        * on the frame it opens */
       else if (layer != VIDEO_WINDOW_UI_MENU)
          continue;
-      t->window = VIDEO_WINDOWS_PRESENTATION;
+      t->window = route->ui_window ? route->ui_window
+         : VIDEO_WINDOWS_PRESENTATION;
       t->dims   = planned;
       t->wait   = !shown;
    }
+   /* Its touches the overlay's once the window shows it */
+   video_driver_set_overlay_on_touch_screen(
+            video_st->windows_ui[VIDEO_WINDOW_UI_OVERLAY].window
+         && !video_st->windows_ui[VIDEO_WINDOW_UI_OVERLAY].wait);
 }
 
 /* App thread: a window @out asks for differently from the last
@@ -5171,13 +5341,17 @@ static VIDEO_NOINLINE const video_windows_frame_t *video_driver_windows_frame(
          ? VIDEO_WINDOW_ATTACHED : VIDEO_WINDOW_SEPARATE;
       w->fullscreen = settings->bools.video_screen_window_fullscreen[i];
       w->pos_set    = settings->bools.video_screen_window_pos_set[i];
+      w->both       = string_is_equal(display, VIDEO_WINDOW_DISPLAY_BOTH);
       w->edit       = redraw ? 0 : video_st->windows_edit[i];
    }
    out->core          = video_st->views_core;
    out->core_dims     = video_st->views_frame_dims;
    video_driver_views_params(settings, &params);
    out->single_aspect = params.single_aspect;
-   out->stereo_mode   = params.stereo_mode;
+   /* A driver with its own eyes lays its windows out flat, as its main
+    * one (the 3DS's bottom screen) */
+   out->stereo_mode   = BIT32_GET(flags, GFX_CTX_FLAGS_VIDEO_VIEWS_OWN_EYES)
+      ? VIDEO_STEREO_MODE_2D : params.stereo_mode;
    out->screen_layout = params.screen_layout;
    out->rotation      = params.rotation;
    out->stretch       = params.stretch;
@@ -5199,6 +5373,8 @@ static VIDEO_NOINLINE const video_windows_frame_t *video_driver_windows_frame(
       memset(out->ui, 0, sizeof(out->ui));
       if (route->display)
          out->window_ui[VIDEO_WINDOWS_PRESENTATION] = route->ui;
+      else if (route->ui_window)
+         out->window_ui[route->ui_window] = route->ui;
    }
    else
    {
@@ -5207,10 +5383,12 @@ static VIDEO_NOINLINE const video_windows_frame_t *video_driver_windows_frame(
       unsigned client = 0;
       const video_window_display_t *list;
       video_windows_routes_t *box = &video_st->windows_routes;
-      /* Laid out in the slot it is published in */
-      video_windows_route_t *lent = &box->slot[box->next];
-      memset(lent, 0, sizeof(*lent));
-      route        = lent;
+      /* Placed in place: a frame placed from what the last was keeps it
+       * with no copy; a new one is copied once into the slot it is
+       * published in */
+      video_windows_route_t *placed = &video_st->windows_route;
+      bool changed                  = true;
+      route        = placed;
       display_was = out->display;
       out->serial++;
       /* Read once, so placement and the UI agree */
@@ -5244,28 +5422,52 @@ static VIDEO_NOINLINE const video_windows_frame_t *video_driver_windows_frame(
       forced = video_st->windows_forced_attached
              | video_st->windows_closed_attached;
       if (list && !list[0].monitor)
-         video_driver_windows_place(video_st, settings, list, count,
-               &in, lent);
-#ifndef ANDROID
+         changed = video_driver_windows_place(video_st, settings, list,
+               count, &in, placed);
       else
+      {
+         /* Not placement's route any more: placed again from scratch */
+         video_st->windows_host.placed.valid = false;
+#ifndef VIDEO_WINDOWS_PLACED
          video_windows_resolve(list, count,
                (const char (*)[VIDEO_WINDOW_DISPLAY_NAME_SIZE])
                settings->arrays.video_screen_display, out->settings,
-               lent);
+               placed);
+#ifdef HAVE_OVERLAY
+         /* The overlay across a screen's own window on another touch
+          * monitor, whose touches are then the overlay's */
+         if (     settings->bools.input_overlay_touch_screen
+               && input_driver_overlay_shown())
+            placed->ui_window = video_windows_overlay_window(list, count,
+                  out->settings, placed, out->core.num_screens);
+         if (placed->ui_window)
+            placed->ui |= VIDEO_WINDOW_UI_BIT(VIDEO_WINDOW_UI_OVERLAY);
 #endif
-      video_driver_windows_ui(video_st, list, count, lent, &in, client,
+#else
+         memset(placed, 0, sizeof(*placed));
+#endif
+      }
+      video_driver_windows_ui(video_st, list, count, placed, &in, client,
             out);
 #ifdef ANDROID
-      video_st->windows_blank.placed = lent->display;
+      video_st->windows_blank.placed = placed->display;
       if (video_windows_blank_active(&video_st->windows_blank,
                settings->uints.video_blank_unused_screens))
          video_driver_blank_unused(video_st, settings, list, count);
 #endif
       for (i = 0; i < RETRO_VIDEO_VIEWS_MAX; i++)
-         lent->edit[i] = video_st->windows_edit[i];
-      if (memcmp(lent, &video_st->windows_route, sizeof(*lent)))
+         if (placed->edit[i] != video_st->windows_edit[i])
+         {
+            placed->edit[i] = video_st->windows_edit[i];
+            changed         = true;
+         }
+      /* Published when it differs from the last published */
+      if (     changed
+            && (  !box->last
+               || memcmp(placed, &box->slot[box->last - 1],
+                  sizeof(*placed))))
       {
-         video_st->windows_route = *lent;
+         box->slot[box->next] = *placed;
          video_window_slot_publish(&box->published, &box->next,
                &box->last);
       }
@@ -5328,6 +5530,40 @@ static VIDEO_NOINLINE const video_windows_frame_t *video_driver_windows_frame(
 }
 #endif
 
+/* For a core without a map: the one Split Frame Into Screens cuts its
+ * frames into, empty when the setting is Off or the frame too small.
+ * Worked out again for a @fresh frame whose @core_dims, settings or
+ * pixel aspect differ from the last, else kept. */
+static VIDEO_NOINLINE const video_views_map_t *video_driver_views_split(
+      video_driver_state_t *video_st, const settings_t *settings,
+      unsigned core_dims, bool fresh)
+{
+   const struct retro_game_geometry *g = &video_st->av_info.geometry;
+   float pixel_aspect                  = 0.0f;
+   if (!fresh)
+      return &video_st->views_split;
+   if (g->aspect_ratio > 0.0f && g->base_width && g->base_height)
+      pixel_aspect = g->aspect_ratio * (float)g->base_height
+         / (float)g->base_width;
+   if (     video_st->views_split_valid
+         && video_st->views_split_mode   == settings->uints.video_split_screens
+         && video_st->views_split_gap    == settings->uints.video_split_gap
+         && video_st->views_split_core   == core_dims
+         && video_st->views_split_aspect == pixel_aspect)
+      return &video_st->views_split;
+   /* Empties it when Off, or the frame leaves no screen */
+   video_views_split(settings->uints.video_split_screens,
+         settings->uints.video_split_gap, core_dims, pixel_aspect,
+         &video_st->views_split);
+   video_st->views_split_mode   = settings->uints.video_split_screens;
+   video_st->views_split_gap    = settings->uints.video_split_gap;
+   video_st->views_split_core   = core_dims;
+   video_st->views_split_aspect = pixel_aspect;
+   video_st->views_split_valid  = true;
+   video_st->views_gen++;
+   return &video_st->views_split;
+}
+
 /* Fills the frame's views and layout. A repeated frame (no data), or one
  * that will not be presented (frameskip), reuses the last map, since the
  * driver's last presented (or repeated) textures still match it. @now
@@ -5338,6 +5574,7 @@ static void video_driver_views_frame(video_driver_state_t *video_st,
       video_frame_info_t *video_info)
 {
    gfx_ctx_flags_t flags;
+   const video_views_map_t *map;
    bool allowed;
    bool presented;
    bool redraw = false;
@@ -5351,35 +5588,65 @@ static void video_driver_views_frame(video_driver_state_t *video_st,
 #ifdef HAVE_VIDEO_WINDOWS
    windows     = settings->bools.video_windows_enable;
 #endif
+   /* The core's map, or one its frames are cut into */
+   map         = &video_st->views;
+   if (!map->num_views)
+      map      = video_driver_views_split(video_st, settings, core_dims,
+            data && render_frame && !redraw);
    flags.flags = 0;
-   if (video_st->views.num_views || windows)
+   if (map->num_views || windows)
       video_context_driver_get_flags(&flags);
-   allowed     = video_st->views.num_views
+   allowed     = map->num_views
       && BIT32_GET(flags.flags, GFX_CTX_FLAGS_VIDEO_VIEWS);
-   memset(&video_info->views,        0, sizeof(video_info->views));
-   memset(&video_info->views_layout, 0, sizeof(video_info->views_layout));
    video_info->windows = NULL;
    presented   = allowed && video_st->views_presented;
+   /* Snapshotted again only when the map or a size changed */
    if (allowed && data && render_frame && !redraw)
    {
-      presented = video_views_snapshot(&video_st->views,
-            core_dims, dims, &video_st->views_frame);
-      if (presented)
+      if (     !video_st->views_snap_valid
+            || video_st->views_snap_map  != map
+            || video_st->views_snap_gen  != video_st->views_gen
+            || video_st->views_snap_core != core_dims
+            || video_st->views_snap_dims != dims)
       {
-         video_st->views_core       = video_st->views;
-         video_st->views_frame_dims = core_dims;
+         video_st->views_snap_ok    = video_views_snapshot(map,
+               core_dims, dims, &video_st->views_frame);
+         if (video_st->views_snap_ok)
+         {
+            video_st->views_core       = *map;
+            video_st->views_frame_dims = core_dims;
+            video_st->views_core_gen++;
+         }
+         video_st->views_snap_map   = map;
+         video_st->views_snap_gen   = video_st->views_gen;
+         video_st->views_snap_core  = core_dims;
+         video_st->views_snap_dims  = dims;
+         video_st->views_snap_valid = true;
       }
+      presented = video_st->views_snap_ok;
    }
 #ifdef HAVE_VIDEO_WINDOWS
    /* With or without views: it also places the menu and decides the
     * idle logo */
    video_info->windows = video_driver_windows_frame(video_st, settings,
          flags.flags, redraw, now);
+   /* With no screen windows the overlay is in the main window */
+   if (!video_info->windows && !redraw)
+      video_driver_set_overlay_on_touch_screen(false);
 #else
    (void)now;
 #endif
    if (presented)
    {
+      /* Without the screens that have windows of their own, but for
+       * those shown in both (Both) */
+      unsigned stereo  = BIT32_GET(flags.flags,
+            GFX_CTX_FLAGS_VIDEO_VIEWS_OWN_EYES)
+         ? VIDEO_STEREO_MODE_2D : settings->uints.video_stereo_mode;
+      unsigned exclude = video_info->windows
+         ? ((video_info->windows->plan.separate_mask
+               & ~video_info->windows->plan.main_mask)
+            | video_info->windows->plan.hidden_mask) : 0;
       /* Laid out from the core's own map: a CPU filter's scaling must
        * not change a view's shape. The indices match the scaled map. */
       video_info->views = video_st->views_frame;
@@ -5389,20 +5656,23 @@ static void video_driver_views_frame(video_driver_state_t *video_st,
             && (video_driver_xr_headset() & VIDEO_XR_HEADSET_TRACKING))
          video_views_eye_pair(&video_info->views, video_info->headset_eye);
 #endif
-      /* Without the screens that have windows of their own */
-      video_driver_views_layout(settings, &video_st->views_core,
-            video_info->dims,
-            BIT32_GET(flags.flags, GFX_CTX_FLAGS_VIDEO_VIEWS_OWN_EYES)
-            ? VIDEO_STEREO_MODE_2D : settings->uints.video_stereo_mode,
-            true, video_info->windows
-            ? (video_info->windows->plan.separate_mask
-               | video_info->windows->plan.hidden_mask) : 0,
-            &video_info->views_layout);
-      if (!redraw)
-         video_st->views_layout = video_info->views_layout;
+      /* A redraw leaves views_layout as the app thread last wrote it */
+      if (redraw)
+         video_driver_views_layout(settings, &video_st->views_core,
+               video_info->dims, stereo, true, exclude,
+               &video_info->views_layout);
+      else
+         video_driver_views_layout_frame(video_st, settings,
+               video_info->dims, stereo, exclude,
+               &video_info->views_layout);
       /* The menu was laid out whole for this frame. */
       if (video_st->views_fallback)
          video_info->views_layout.ui_per_eye = false;
+   }
+   else
+   {
+      memset(&video_info->views,        0, sizeof(video_info->views));
+      memset(&video_info->views_layout, 0, sizeof(video_info->views_layout));
    }
    if (redraw)
       return;
@@ -5417,7 +5687,7 @@ static void video_driver_views_frame(video_driver_state_t *video_st,
     * is about to build, not the one presenting until then. */
    if (!runloop_is_content_switching())
       video_driver_views_set_count(video_st,
-            allowed ? video_st->views.num_views : 0);
+            allowed ? map->num_views : 0);
 }
 
 #ifdef HAVE_OVERLAY

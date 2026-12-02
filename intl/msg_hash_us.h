@@ -7987,6 +7987,18 @@ MSG_HASH(
    "Horizontal"
    )
 MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_LAYOUT_AUTO,
+   "Auto"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_VIDEO_SPLIT_SCREENS_STACKED,
+   "Top and Bottom"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_VIDEO_SPLIT_SCREENS_SIDE_BY_SIDE,
+   "Side by Side"
+   )
+MSG_HASH(
    MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_SEPARATE,
    "Separate"
    )
@@ -8036,11 +8048,11 @@ MSG_HASH(
    )
 MSG_HASH(
    MENU_ENUM_SUBLABEL_VIDEO_SCREEN_DISPLAY,
-   "The display this game screen appears on. Auto picks one; Off leaves it out."
+   "The display this game screen appears on. Auto picks one; Both shows it on another display and on RetroArch's own as well; Off leaves it out."
    )
 MSG_HASH(
    MENU_ENUM_SUBLABEL_VIDEO_SCREEN_DISPLAY_DESKTOP,
-   "Where this game screen appears: in the main window, in a window of its own on a monitor, or nowhere. Auto keeps Game Screen 1 in the main window and gives the others a window on another monitor."
+   "Where this game screen appears: in the main window, in a window of its own on a monitor, both, or nowhere. Auto keeps Game Screen 1 in the main window and gives the others a window on another monitor."
    )
 MSG_HASH(
    MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_WINDOW_FULLSCREEN,
@@ -8101,6 +8113,10 @@ MSG_HASH(
 MSG_HASH(
    MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_MAIN,
    "Main Window"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_BOTH,
+   "Both"
    )
 MSG_HASH(
    MENU_ENUM_LABEL_VALUE_VIDEO_NOTIFICATIONS_WITH_GAME,
@@ -15654,6 +15670,14 @@ MSG_HASH(
 MSG_HASH(
    MENU_ENUM_SUBLABEL_INPUT_OVERLAY_AUTO_ROTATE,
    "If supported by current overlay, automatically rotate layout to match screen orientation/aspect ratio."
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VALUE_INPUT_OVERLAY_TOUCH_SCREEN,
+   "Overlay on Touch Screen"
+   )
+MSG_HASH(
+   MENU_ENUM_SUBLABEL_INPUT_OVERLAY_TOUCH_SCREEN,
+   "Draw the overlay on the device's own touch screen, such as the 3DS's bottom screen, where it takes that screen's touches, instead of over the game."
    )
 /* GENERATED REGION: overlay auto-scale setting (see settings_def_overlay_auto_scale.h). */
 #define SETTINGS_DEF_STRINGS_PASS

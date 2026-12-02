@@ -48,7 +48,6 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include "input/common/wayland_common_webos.h"
 #endif
 
 #include <setjmp.h>
@@ -472,11 +471,6 @@ struct rarch_state
    char dir_savefile[DIR_MAX_LENGTH];
    char dir_savestate[DIR_MAX_LENGTH];
 };
-
-/* Forward declarations */
-#ifdef HAVE_LIBNX
-void libnx_apply_overclock(void);
-#endif
 
 static struct rarch_state rarch_st;
 
@@ -10296,6 +10290,9 @@ bool retroarch_main_init_core(int argc, char *argv[],
             "===========================================================\n");
          RARCH_LOG_OUTPUT("%s", str_output);
       }
+#ifdef HAVE_LIBNX
+      libnx_log_boot_clocks();
+#endif
    }
 
 #if defined(DEBUG) && defined(HAVE_DRMINGW)
@@ -11018,6 +11015,8 @@ bool retroarch_ctl(enum rarch_ctl_state state, void *data)
          }
          break;
       case RARCH_CTL_CORE_OPTION_UPDATE_DISPLAY:
+         /* Asked after option value changes */
+         ui_companion_driver_notify_core_options();
          if (   runloop_st->core_options
              && runloop_st->core_options_callback.update_display)
          {
@@ -11513,9 +11512,6 @@ static void retroarch_main_quit_finish(bool first)
    game_ai_shutdown();
 #endif
 
-#if defined(WEBOS) && defined(HAVE_WAYLAND)
-   shutdown_webos_contexts();
-#endif
 }
 
 /* A state task the quit has to see through: a save still writing, or

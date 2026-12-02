@@ -591,8 +591,9 @@
 #define DEFAULT_VIDEO_D3D9EX_PRESENT false
 
 /* Screens a core sends as views may go to a window or display of their
- * own. Android puts them on a second display when there is one. */
-#if defined(ANDROID)
+ * own. Android puts them on a second display when there is one, the 3DS
+ * on its bottom screen. */
+#if defined(ANDROID) || defined(_3DS)
 #define DEFAULT_VIDEO_WINDOWS_ENABLE true
 #else
 #define DEFAULT_VIDEO_WINDOWS_ENABLE false
@@ -811,6 +812,10 @@
 #define DEFAULT_INPUT_OVERLAY_Y_SEPARATION_PORTRAIT 0.0f
 #define DEFAULT_INPUT_OVERLAY_X_OFFSET_PORTRAIT 0.0f
 #define DEFAULT_INPUT_OVERLAY_Y_OFFSET_PORTRAIT 0.0f
+
+/* Draw the overlay on a touch screen of the device's own, apart from
+ * the game's display, where the video driver has one */
+#define DEFAULT_OVERLAY_TOUCH_SCREEN true
 
 #if defined(RARCH_MOBILE)
 #define DEFAULT_OVERLAY_AUTO_ROTATE true

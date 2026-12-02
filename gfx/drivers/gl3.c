@@ -130,6 +130,31 @@ struct gl3_views_fbo
    GLuint tex;
 };
 
+#if defined(HAVE_SLANG) && defined(HAVE_VIDEO_WINDOWS)
+/* Screens in windows of their own, or placed on displays of their own
+ * with the UI there too */
+#define GL3_WINDOWS
+
+/* A window of screens' own: the context's record, which stays put
+ * until its destroy, and this frame's draw of it, prepared with the
+ * main window's views (gl3_windows_pick()): its layout, in the slot it
+ * is published from, and its views' chains, whose passes the main
+ * window's run */
+struct gl3_window
+{
+   video_window_native_t native;
+   /* Anaglyph and interlaced draw both eyes into it first */
+   struct gl3_views_fbo  canvas;
+   video_views_target_t  canvas_target;
+   video_views_layout_t *layout;
+   gl3_filter_chain_t   *chains[RETRO_VIDEO_VIEWS_MAX];
+   /* A bit a view whose chain another window, or the main one, runs */
+   unsigned              shared;
+   bool                  blend;
+   bool                  prepared;
+};
+#endif
+
 #ifdef HAVE_GLSL
 #define MEDIA_GEN_FB glGenFramebuffers
 #define MEDIA_DELETE_FB glDeleteFramebuffers
@@ -232,6 +257,27 @@ typedef struct gl3
       bool ui_pass;
       bool copy_image;
    } views;
+#ifdef GL3_WINDOWS
+   /* The screens' own windows, by window id; [0] is the main window
+    * and stays unused */
+   struct
+   {
+      struct gl3_window    win[RETRO_VIDEO_VIEWS_MAX];
+      const char          *ui_msg;
+      video_windows_held_t held;
+      /* The UI layers drawn at another size than they were laid out
+       * at: in a window that is not their size, or over the main
+       * window when theirs can't draw */
+      struct gl3_views_fbo ui;
+      video_views_target_t ui_target;
+      /* This frame's UI layers for another window, VIDEO_WINDOW_UI_BIT()s,
+       * the size they were laid out at, and the window they go to until
+       * it draws them; 0 while it can't */
+      unsigned             ui_layers;
+      unsigned             ui_dims;
+      unsigned             ui_window;
+   } windows;
+#endif
 #ifdef HAVE_GL3_XR
    /* Headset output: the host, and the headset's own chains, one per
     * view and one for the whole frame, drawn from the views' copies, as
@@ -583,6 +629,10 @@ static bool gl3_views_target_retire(gl3_t *gl, struct gl3_views_fbo *t);
 #ifdef HAVE_GL3_XR
 static void gl3_xr_start(gl3_t *gl);
 static void gl3_xr_free(gl3_t *gl);
+#endif
+#ifdef GL3_WINDOWS
+static void gl3_windows_retire_all(gl3_t *gl);
+static void gl3_windows_take(gl3_t *gl);
 #endif
 
 /* Straight alpha. Into the transparent UI layer, alpha accumulates as
@@ -2587,6 +2637,11 @@ static void gl3_destroy_resources(gl3_t *gl)
 #endif
    gl->media_shader_chain = NULL;
 
+#ifdef GL3_WINDOWS
+   /* Before the context, which sweeps what is left */
+   if (gl->ctx_driver && gl->ctx_driver->windows)
+      gl3_windows_retire_all(gl);
+#endif
 #ifdef HAVE_SLANG
    gl3_views_free_chains(gl, 0, true);
    gl3_views_free_copies(gl, 0);
@@ -4384,6 +4439,9 @@ static void *gl3_init(const video_info_t *video)
    if (video->source_fp16 && !gl->scrgb.active)
       goto error;
    gl3_publish_flags(gl);
+#ifdef GL3_WINDOWS
+   gl3_windows_take(gl);
+#endif
 #ifdef HAVE_GL3_XR
    gl3_xr_start(gl);
 #endif
@@ -6061,6 +6119,593 @@ static void gl3_views_sync_params(gl3_t *gl, gl3_filter_chain_t *fc)
                video_shader_param_get(&live->parameters[j]));
 }
 
+#ifdef GL3_WINDOWS
+/* Events a frame takes from the context's windows */
+#define GL3_WINDOW_EVENTS 8
+
+static void gl3_views_init_blend(gl3_t *gl);
+static void gl3_views_quad(gl3_t *gl, GLuint prog,
+      const struct gl3_buffer_locations *loc, GLuint tex);
+
+/* Window @w let go: its canvas, then the context's window, which @keep
+ * leaves up for the next driver where the context can, and input stops
+ * mapping into it */
+static void gl3_window_retire(gl3_t *gl, unsigned w, bool keep)
+{
+   struct gl3_window *win             = &gl->windows.win[w];
+   const gfx_ctx_window_driver_t *ctx = gl->ctx_driver->windows;
+   gl3_vv_target_drop(gl, &win->canvas_target, &win->canvas);
+   if (keep && ctx->keep)
+      ctx->keep(gl->ctx_data, &win->native);
+   else
+      ctx->destroy(gl->ctx_data, &win->native);
+   video_driver_publish_window_layout(w, 0, 0, NULL, NULL, 0, 0);
+   memset(win, 0, sizeof(*win));
+   gl->windows.held.live &= ~(1u << w);
+}
+
+/* At teardown, before the context, which sweeps what is left: each
+ * window kept as last drawn */
+static void gl3_windows_retire_all(gl3_t *gl)
+{
+   unsigned w;
+   for (w = 1; w < RETRO_VIDEO_VIEWS_MAX; w++)
+      if (gl->windows.held.live & (1u << w))
+         gl3_window_retire(gl, w, true);
+   gl3_vv_target_drop(gl, &gl->windows.ui_target, &gl->windows.ui);
+}
+
+/* Window @w can be drawn this frame: made, configured, presentable and
+ * not kept */
+static bool gl3_window_ready(const gl3_t *gl,
+      const video_windows_frame_t *f, unsigned w)
+{
+   const struct gl3_window *win = &gl->windows.win[w];
+   return (gl->windows.held.live & (1u << w))
+      && !(f->window_keep & (1u << w))
+      && win->native.configured && win->native.presentable
+      && VIDEO_SCALE_W(win->native.dims)
+      && VIDEO_SCALE_H(win->native.dims);
+}
+
+/* The windows the last driver left up, taken where the screens still
+ * want them */
+static void gl3_windows_take(gl3_t *gl)
+{
+   static const video_views_layout_t no_layout;
+   static const video_views_map_t no_map;
+   unsigned w;
+   const gfx_ctx_window_driver_t *ctx = gl->ctx_driver
+      ? gl->ctx_driver->windows : NULL;
+   if (!ctx || !ctx->take)
+      return;
+   for (w = 1; w < RETRO_VIDEO_VIEWS_MAX; w++)
+   {
+      struct gl3_window *win = &gl->windows.win[w];
+      unsigned display       = 0;
+      if (!ctx->take(gl->ctx_data, w, &win->native, &display))
+         continue;
+      gl->windows.held.live       |= 1u << w;
+      gl->windows.held.display[w]  = display;
+      video_driver_publish_window_layout(w, win->native.generation,
+            display, &no_layout, &no_map, 0, win->native.dims);
+   }
+}
+
+/* Window @w's screens back in the main window: closed by the @user
+ * until the next restore or an edit of their rows, failed until the
+ * next retry */
+static void gl3_window_attach(gl3_t *gl, const video_windows_frame_t *f,
+      unsigned w, bool user)
+{
+   if (user)
+   {
+      video_driver_close_windows(f, f->window_screens[w]);
+      gl->windows.held.closed_edit[w] = f->settings[w].edit;
+      gl->windows.held.closed        |= 1u << w;
+   }
+   else
+   {
+      video_driver_attach_windows(f->window_screens[w], f->retry);
+      gl->windows.held.failed        |= 1u << w;
+   }
+   if (gl->windows.held.live & (1u << w))
+      gl3_window_retire(gl, w, false);
+}
+
+/* What @f asks of window @w, at the generation it has */
+static void gl3_window_request(gl3_t *gl, const video_windows_frame_t *f,
+      unsigned w, video_window_request_t *out)
+{
+   memset(out, 0, sizeof(*out));
+   out->screen     = w;
+   out->screens    = f->window_screens[w];
+   out->generation = gl->windows.win[w].native.generation;
+   out->settings   = f->settings[w];
+   out->display    = f->display;
+}
+
+/* Window @w for @f's screens there, on @f's display */
+static bool gl3_window_make(gl3_t *gl, const video_windows_frame_t *f,
+      unsigned w)
+{
+   video_window_request_t request;
+   struct gl3_window *win = &gl->windows.win[w];
+
+   memset(win, 0, sizeof(*win));
+   gl3_window_request(gl, f, w, &request);
+   request.generation = video_driver_window_generation();
+   if (     !request.generation
+         || !gl->ctx_driver->windows->create(gl->ctx_data, &request,
+            &win->native))
+      return false;
+   gl->windows.held.live       |= 1u << w;
+   gl->windows.held.display[w]  = f->display;
+   return true;
+}
+
+/* The screens' own windows before this frame's views: their events
+ * taken, made, let go of and updated. Nothing is drawn yet. */
+static VIDEO_NOINLINE void gl3_windows_prepare(gl3_t *gl,
+      const video_frame_info_t *video_info)
+{
+   unsigned w, retire, create;
+   unsigned closed                    = 0;
+   unsigned user_closed               = 0;
+   const video_windows_frame_t *f     = video_info->windows;
+   const gfx_ctx_window_driver_t *ctx = gl->ctx_driver->windows;
+
+   for (w = 1; w < RETRO_VIDEO_VIEWS_MAX; w++)
+      gl->windows.win[w].prepared = false;
+   if (gl->windows.held.live)
+   {
+      unsigned i, count;
+      video_window_event_t events[GL3_WINDOW_EVENTS];
+      count = ctx->poll(gl->ctx_data, events, GL3_WINDOW_EVENTS);
+      for (i = 0; i < count; i++)
+      {
+         unsigned id = events[i].screen;
+         if (     !id || id >= RETRO_VIDEO_VIEWS_MAX
+               || !(gl->windows.held.live & (1u << id))
+               || gl->windows.win[id].native.generation
+                  != events[i].generation)
+            continue;
+         if (events[i].kind == VIDEO_WINDOW_EVENT_CLOSE)
+         {
+            closed |= 1u << id;
+            if (events[i].user)
+               user_closed |= 1u << id;
+         }
+         else if (     events[i].kind == VIDEO_WINDOW_EVENT_GEOMETRY
+                    && events[i].save_dims
+                    && (gl->windows.held.made_known & (1u << id)))
+         {
+            video_driver_publish_window_bounds(id,
+                  gl->windows.held.made_screens[id],
+                  gl->windows.held.made[id].edit, events[i].save_pos,
+                  events[i].save_dims, events[i].save_moved);
+            video_windows_held_saved(&gl->windows.held, id,
+                  events[i].save_pos, events[i].save_dims,
+                  events[i].save_moved);
+         }
+         else if (     events[i].kind == VIDEO_WINDOW_EVENT_FOCUS_GAIN
+                    || events[i].kind == VIDEO_WINDOW_EVENT_FOCUS_LOSS)
+            video_driver_publish_window_focus(id, events[i].generation,
+                  events[i].kind == VIDEO_WINDOW_EVENT_FOCUS_GAIN);
+      }
+   }
+   video_windows_steps(&gl->windows.held, f, &retire, &create);
+   for (w = 1; w < RETRO_VIDEO_VIEWS_MAX; w++)
+      if (retire & (1u << w))
+         gl3_window_retire(gl, w, false);
+   if (!f)
+      return;
+   /* Marked after steps(), which clears the marks when this frame's
+    * counts moved, so a closed window waits for the next one */
+   for (w = 1; w < RETRO_VIDEO_VIEWS_MAX; w++)
+      if (     (closed & (1u << w))
+            && (f->window_screens[w] || f->window_ui[w]))
+         gl3_window_attach(gl, f, w, (user_closed & (1u << w)) != 0);
+   create &= ~closed;
+   for (w = 1; w < RETRO_VIDEO_VIEWS_MAX; w++)
+   {
+      if (!(create & (1u << w)) || gl3_window_make(gl, f, w))
+         continue;
+      RARCH_WARN("[GLCore] A screen window can't be made. "
+            "What it shows stays in the main window.\n");
+      gl3_window_attach(gl, f, w, false);
+   }
+   for (w = 1; w < RETRO_VIDEO_VIEWS_MAX; w++)
+      if (gl->windows.held.update & gl->windows.held.live & (1u << w))
+      {
+         video_window_request_t request;
+         gl3_window_request(gl, f, w, &request);
+         ctx->update(gl->ctx_data, &gl->windows.win[w].native, &request);
+      }
+}
+
+/* With the main window's views picked into @chains and @rects: each
+ * window that shows screens laid out in its own slot, and its views'
+ * chains picked there too, into @chains and @rects as well, so the
+ * frame's copies and its chains' passes cover them. A view whose chain
+ * runs for another window, its history moving once a frame, is drawn
+ * through it there only. */
+static void gl3_windows_pick(gl3_t *gl, const video_frame_info_t *video_info,
+      bool stock, gl3_filter_chain_t **chains, video_views_rect_t *rects)
+{
+   unsigned w, i;
+   const video_windows_frame_t *f = video_info->windows;
+
+   if (!f)
+      return;
+   for (w = 1; w < RETRO_VIDEO_VIEWS_MAX; w++)
+   {
+      video_views_rect_t win_rects[RETRO_VIDEO_VIEWS_MAX];
+      struct gl3_window *win = &gl->windows.win[w];
+      unsigned dims          = win->native.dims;
+      bool all_areas;
+      if (     !f->window_screens[w]
+            || !gl3_window_ready(gl, f, w)
+            /* Laid out in the slot it is published in: no copy of it */
+            || !(win->layout = video_driver_lend_window_layout(w)))
+         continue;
+      video_driver_window_layout_screens(f, f->window_screens[w], dims,
+            win->layout);
+      if (win->layout->offscreen && !gl->views.blend_tried)
+         gl3_views_init_blend(gl);
+      win->blend = win->layout->offscreen
+         && gl->pipelines.stereo_anaglyph && gl->pipelines.stereo_interlaced
+         && gl3_vv_target_ensure(gl, &win->canvas_target, &win->canvas,
+               win->layout->canvas_dims);
+      if (!win->layout->offscreen)
+         gl3_vv_target_drop(gl, &win->canvas_target, &win->canvas);
+      all_areas = win->blend || !win->layout->offscreen;
+      if (!gl3_vv_pick_chains(gl, &gl->views.chains, &video_info->views,
+               win->layout, stock, all_areas,
+               win->blend ? win->layout->canvas_dims : dims, win->chains,
+               win_rects))
+         continue;
+      win->shared = 0;
+      for (i = 0; i < RETRO_VIDEO_VIEWS_MAX; i++)
+      {
+         if (!win->chains[i])
+            continue;
+         if (chains[i])
+         {
+            win->shared |= 1u << i;
+            continue;
+         }
+         chains[i] = win->chains[i];
+         rects[i]  = win_rects[i];
+      }
+      win->prepared = true;
+   }
+}
+
+/* This frame's UI layers that go to another window, as
+ * VIDEO_WINDOW_UI_BIT()s, which the main window leaves out; 0 when every
+ * layer stays there. Those with something to draw go to their window,
+ * once it can draw, or with *@in_main over the main window at once
+ * where it can't and they don't wait for it. Before the views, which
+ * draw them in a window of screens. */
+static unsigned gl3_window_ui_prepare(gl3_t *gl,
+      const video_frame_info_t *video_info, const char *msg,
+      bool *in_main)
+{
+   unsigned l, drawn;
+   unsigned w                     = 0;
+   unsigned dims                  = 0;
+   unsigned away                  = 0;
+   const video_windows_frame_t *f = video_info->windows;
+   bool ready;
+
+   *in_main              = false;
+   gl->windows.ui_window = 0;
+   gl->windows.ui_layers = 0;
+   if (f)
+      for (l = 0; l < VIDEO_WINDOW_UI_LAYERS; l++)
+      {
+         unsigned lw = f->ui[l].window;
+         if (!lw || lw >= RETRO_VIDEO_VIEWS_MAX || (w && lw != w))
+            continue;
+         if (!w)
+         {
+            w    = lw;
+            dims = f->ui[l].dims;
+         }
+         away |= VIDEO_WINDOW_UI_BIT(l);
+      }
+   if (!away)
+   {
+      gl3_vv_target_drop(gl, &gl->windows.ui_target, &gl->windows.ui);
+      return 0;
+   }
+   /* The scRGB composite takes one target: the UI stays in it */
+   if (gl->scrgb.active)
+      return 0;
+   /* Not drawn again by the BFI light dupes */
+   if (gl->flags & GL3_FLAG_FRAME_DUPE_LOCK)
+      return away;
+   drawn = VIDEO_WINDOW_UI_DRAWN(away,
+         (gl->flags & GL3_FLAG_MENU_TEXTURE_ENABLE) ? true : false,
+         (gl->flags & GL3_FLAG_OVERLAY_ENABLE) ? true : false, msg,
+         video_info->statistics_show, video_info->widgets_visible);
+   if (!drawn)
+      return away;
+   ready = gl3_window_ready(gl, f, w);
+   for (l = 0; l < VIDEO_WINDOW_UI_LAYERS; l++)
+      if (     (drawn & VIDEO_WINDOW_UI_BIT(l))
+            && (ready || !f->ui[l].wait))
+         gl->windows.ui_layers |= VIDEO_WINDOW_UI_BIT(l);
+   if (!gl->windows.ui_layers)
+      return away;
+   gl->windows.ui_dims = dims;
+   gl->windows.ui_msg  = msg;
+   if (ready)
+      gl->windows.ui_window = w;
+   else
+      *in_main            = true;
+   /* Laid out at its window's size: drawn on its back buffer, no image */
+   if (ready && dims == gl->windows.win[w].native.dims)
+      gl3_vv_target_drop(gl, &gl->windows.ui_target, &gl->windows.ui);
+   return away;
+}
+
+#ifdef HAVE_OVERLAY
+/* The overlay across the whole target, as the touch screen's touches
+ * are read */
+static void gl3_window_ui_overlay(gl3_t *gl, unsigned width,
+      unsigned height)
+{
+   uint32_t full = gl->flags & GL3_FLAG_OVERLAY_FULLSCREEN;
+   gl->flags    |= GL3_FLAG_OVERLAY_FULLSCREEN;
+   gl3_render_overlay(gl, width, height);
+   if (!full)
+      gl->flags &= ~GL3_FLAG_OVERLAY_FULLSCREEN;
+}
+#endif
+
+/* This frame's window UI layers on the bound target, @width x @height */
+static void gl3_window_ui_layers(gl3_t *gl, video_frame_info_t *video_info,
+      unsigned width, unsigned height)
+{
+   unsigned layers = gl->windows.ui_layers;
+   const char *msg = gl->windows.ui_msg;
+   bool notes      = (layers
+         & VIDEO_WINDOW_UI_BIT(VIDEO_WINDOW_UI_NOTIFICATIONS)) ? true : false;
+#ifdef HAVE_OVERLAY
+   bool overlay    = (layers & VIDEO_WINDOW_UI_BIT(VIDEO_WINDOW_UI_OVERLAY))
+      && (gl->flags & GL3_FLAG_OVERLAY_ENABLE);
+   if (overlay && video_info->overlay_behind_menu)
+      gl3_window_ui_overlay(gl, width, height);
+#endif
+#if defined(HAVE_MENU)
+   if (     (layers & VIDEO_WINDOW_UI_BIT(VIDEO_WINDOW_UI_MENU))
+         && (gl->flags & GL3_FLAG_MENU_TEXTURE_ENABLE))
+   {
+      menu_driver_frame(
+            (video_info->menu_st_flags & MENU_ST_FLAG_ALIVE) ? true : false,
+            video_info);
+      if (gl->menu_texture)
+         gl3_draw_menu_texture(gl, width, height);
+   }
+   else if (notes && !(gl->flags & GL3_FLAG_MENU_TEXTURE_ENABLE)
+         && video_info->statistics_show)
+      font_driver_render_msg(gl, video_info->stat_text,
+            video_info->stat_text_len,
+            (const struct font_params*)&video_info->osd_stat_params, NULL);
+#endif
+   if (notes)
+   {
+#ifdef HAVE_GFX_WIDGETS
+      if (video_info->widgets_active)
+         gfx_widgets_frame(video_info);
+#endif
+      if (msg && *msg)
+         font_driver_render_msg(gl, msg, strlen(msg), NULL, NULL);
+   }
+#ifdef HAVE_OVERLAY
+   if (overlay && !video_info->overlay_behind_menu)
+      gl3_window_ui_overlay(gl, width, height);
+#endif
+}
+
+/* This frame's window UI layers over @target, sized @target_dims: drawn
+ * on it where they were laid out at its size, else into the image at
+ * theirs, then that over it. The main window's viewport as it was. */
+static void gl3_window_ui_draw(gl3_t *gl, video_frame_info_t *video_info,
+      GLuint target, unsigned target_dims)
+{
+   video_views_ui_dims_t saved;
+   struct video_viewport vp     = gl->vp;
+   struct gl3_viewport chain_vp = gl->filter_chain_vp;
+   unsigned out_vp_dims         = gl->out_vp_dims;
+   unsigned dims                = gl->windows.ui_dims;
+   bool image                   = dims != target_dims;
+
+   if (     image
+         && !gl3_vv_target_ensure(gl, &gl->windows.ui_target,
+            &gl->windows.ui, dims))
+      return;
+   glDisable(GL_SCISSOR_TEST);
+   if (image)
+   {
+      glBindTexture(GL_TEXTURE_2D, gl->windows.ui.tex);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+      glBindTexture(GL_TEXTURE_2D, 0);
+      glBindFramebuffer(GL_FRAMEBUFFER, gl->windows.ui.fbo);
+      glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+      glClear(GL_COLOR_BUFFER_BIT);
+      gl->views.ui_pass = true;
+   }
+   /* Menus and widgets size from video_info->dims, fonts from
+    * video_dims */
+   video_views_ui_enter(&saved, &video_info->dims, &gl->video_dims, dims);
+   gl3_set_viewport(gl, video_info->dims, false, true);
+   gl3_window_ui_layers(gl, video_info, VIDEO_SCALE_W(dims),
+         VIDEO_SCALE_H(dims));
+   video_views_ui_leave(&saved, &video_info->dims, &gl->video_dims);
+   if (image)
+   {
+      /* Drawn over transparent black: its colour is premultiplied */
+      gl->views.ui_pass = false;
+      glBindFramebuffer(GL_FRAMEBUFFER, target);
+      glViewport(0, 0, VIDEO_SCALE_W(target_dims),
+            VIDEO_SCALE_H(target_dims));
+      glDisable(GL_SCISSOR_TEST);
+      glEnable(GL_BLEND);
+      glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+      glBlendEquation(GL_FUNC_ADD);
+      gl3_views_quad(gl, gl->pipelines.alpha_blend,
+            &gl->pipelines.alpha_blend_loc, gl->windows.ui.tex);
+      glDisable(GL_BLEND);
+   }
+   gl->vp              = vp;
+   gl->filter_chain_vp = chain_vp;
+   gl->out_vp_dims     = out_vp_dims;
+   glViewport(VIDEO_POS_X(vp.pos), VIDEO_POS_Y(vp.pos),
+         VIDEO_SCALE_W(vp.dims), VIDEO_SCALE_H(vp.dims));
+}
+
+/* After the main window's UI: this frame's window UI layers in their
+ * window where no screens drew it, cleared and swapped, its touches
+ * mapping off-screen; or with @in_main, or once it fails, over the main
+ * window's back buffer, unless they all wait for it */
+static VIDEO_NOINLINE void gl3_windows_ui(gl3_t *gl,
+      video_frame_info_t *video_info, bool in_main)
+{
+   unsigned l;
+   unsigned w                         = gl->windows.ui_window;
+   const video_windows_frame_t *f     = video_info->windows;
+   const gfx_ctx_window_driver_t *ctx = gl->ctx_driver->windows;
+
+   gl->windows.ui_window = 0;
+   if (w && (gl->windows.held.live & (1u << w)))
+   {
+      struct gl3_window *win = &gl->windows.win[w];
+      unsigned dims          = win->native.dims;
+      if (ctx->bind_gl(gl->ctx_data, &win->native))
+      {
+         video_views_layout_t *layout = video_driver_lend_window_layout(w);
+         glBindFramebuffer(GL_FRAMEBUFFER, 0);
+         glDisable(GL_SCISSOR_TEST);
+         glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+         glClear(GL_COLOR_BUFFER_BIT);
+         gl3_window_ui_draw(gl, video_info, 0, dims);
+         /* False: not shown this time, its last image stays */
+         ctx->present_gl(gl->ctx_data, &win->native);
+         ctx->bind_gl(gl->ctx_data, NULL);
+         glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+         if (layout)
+         {
+            memset(layout, 0, sizeof(*layout));
+            layout->canvas_dims = dims;
+            video_driver_publish_window_layout(w, win->native.generation,
+                  gl->windows.held.display[w], layout, &f->core,
+                  f->core_dims, dims);
+         }
+         return;
+      }
+      ctx->bind_gl(gl->ctx_data, NULL);
+      RARCH_WARN("[GLCore] A screen window can't be drawn. "
+            "What it shows stays in the main window.\n");
+      gl3_window_attach(gl, f, w, false);
+   }
+   if (w)
+   {
+      for (l = 0; l < VIDEO_WINDOW_UI_LAYERS; l++)
+         if (f->ui[l].wait)
+            gl->windows.ui_layers &= ~VIDEO_WINDOW_UI_BIT(l);
+      in_main = gl->windows.ui_layers != 0;
+   }
+   if (in_main)
+      gl3_window_ui_draw(gl, video_info, 0, video_info->dims);
+}
+
+/* The windows prepared this frame, drawn after the main window's
+ * placements and before its chains end the frame: each placement
+ * through its view's chain, whose passes the main window ran, or
+ * straight from @src with @direct, as @d draws the main window's, and
+ * this frame's window UI layers over the window they go to; then
+ * swapped at interval 0, the main window's swap staying the only one
+ * that waits. */
+static void gl3_windows_draw(gl3_t *gl, video_frame_info_t *video_info,
+      const struct gl3_views_draw *d, bool direct)
+{
+   unsigned w;
+   bool bound                         = false;
+   const video_windows_frame_t *f     = d->video_info->windows;
+   const gfx_ctx_window_driver_t *ctx = gl->ctx_driver->windows;
+
+   for (w = 1; w < RETRO_VIDEO_VIEWS_MAX; w++)
+   {
+      unsigned i, target_dims;
+      struct gl3_views_draw wd;
+      gl3_filter_chain_t *chains[RETRO_VIDEO_VIEWS_MAX];
+      struct gl3_window *win = &gl->windows.win[w];
+      unsigned dims          = win->native.dims;
+      if (!win->prepared)
+         continue;
+      win->prepared = false;
+      /* Straight from the frame a view may be drawn twice; through a
+       * chain only where its passes ran for it */
+      for (i = 0; i < RETRO_VIDEO_VIEWS_MAX; i++)
+         chains[i] = (!direct && (win->shared & (1u << i)))
+            ? NULL : win->chains[i];
+      if (!ctx->bind_gl(gl->ctx_data, &win->native))
+      {
+         ctx->bind_gl(gl->ctx_data, NULL);
+         RARCH_WARN("[GLCore] A screen window can't be drawn. "
+               "What it shows stays in the main window.\n");
+         gl3_window_attach(gl, f, w, false);
+         continue;
+      }
+      bound            = true;
+      target_dims      = win->blend ? win->layout->canvas_dims : dims;
+      wd               = *d;
+      wd.target        = win->blend ? win->canvas.fbo : 0;
+      wd.target_height = VIDEO_SCALE_H(target_dims);
+      glBindFramebuffer(GL_FRAMEBUFFER, wd.target);
+      glDisable(GL_SCISSOR_TEST);
+      glClearColor(0.0f, 0.0f, 0.0f, win->blend ? 0.0f : 1.0f);
+      glClear(GL_COLOR_BUFFER_BIT);
+      gl3_vv_draw_placements(gl, &wd, win->layout, chains,
+            win->blend || !win->layout->offscreen, target_dims, direct,
+            win->blend);
+      if (win->blend)
+      {
+         glBindFramebuffer(GL_FRAMEBUFFER, 0);
+         glViewport(0, 0, VIDEO_SCALE_W(dims), VIDEO_SCALE_H(dims));
+         glDisable(GL_BLEND);
+         if (win->layout->stereo_mode == VIDEO_STEREO_MODE_INTERLACED)
+            gl3_views_quad(gl, gl->pipelines.stereo_interlaced,
+                  &gl->pipelines.stereo_interlaced_loc, win->canvas.tex);
+         else
+            gl3_views_quad(gl, gl->pipelines.stereo_anaglyph,
+                  &gl->pipelines.stereo_anaglyph_loc, win->canvas.tex);
+      }
+      if (gl->windows.ui_window == w)
+      {
+         glBindFramebuffer(GL_FRAMEBUFFER, 0);
+         gl3_window_ui_draw(gl, video_info, 0, dims);
+         gl->windows.ui_window = 0;
+      }
+      /* False: not shown this time, its last image stays */
+      ctx->present_gl(gl->ctx_data, &win->native);
+      video_driver_publish_window_layout(w, win->native.generation,
+            gl->windows.held.display[w], win->layout, &f->core,
+            f->core_dims, dims);
+   }
+   if (!bound)
+      return;
+   /* The main window's drawable, target and clear colour again */
+   ctx->bind_gl(gl->ctx_data, NULL);
+   glBindFramebuffer(GL_FRAMEBUFFER, d->target);
+   glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+}
+#endif
+
 /* Each drawn view's chain, as pick_chains (video_views_draw.h), and in
  * *stock whether they are the stock chains. Preset chains come from
  * gl3_views_build_chains() only. */
@@ -6076,7 +6721,13 @@ static bool gl3_views_prepare(gl3_t *gl,
          && gl3_vv_pick_chains(gl, &gl->views.chains, &video_info->views,
             &video_info->views_layout, *stock, all_areas, dims, chains,
             rects))
+   {
+#ifdef GL3_WINDOWS
+      if (gl->windows.held.live)
+         gl3_windows_pick(gl, video_info, *stock, chains, rects);
+#endif
       return true;
+   }
    for (i = 0; i < RETRO_VIDEO_VIEWS_MAX; i++)
       chains[i] = NULL;
    return false;
@@ -6653,7 +7304,7 @@ static void gl3_views_draw_pass(gl3_t *gl, const struct gl3_views_draw *d,
  * draw straight from src, a bottom_up frame or not; with in_place their
  * chains read them there. */
 static void gl3_views_render(gl3_t *gl,
-      const video_frame_info_t *video_info,
+      video_frame_info_t *video_info,
       gl3_filter_chain_t **chains, const video_views_rect_t *rects,
       bool blend, unsigned dims,
       const struct gl3_filter_chain_texture *src, bool bottom_up,
@@ -6711,6 +7362,10 @@ static void gl3_views_render(gl3_t *gl,
    d.bottom_up     = bottom_up;
    gl3_vv_draw_placements(gl, &d, layout, chains,
          blend || !layout->offscreen, target_dims, direct, blend);
+#ifdef GL3_WINDOWS
+   if (gl->windows.held.live)
+      gl3_windows_draw(gl, video_info, &d, direct);
+#endif
 
    for (i = 0; i < video_info->views.num_views; i++)
       if (chains[i] && !direct)
@@ -7331,6 +7986,16 @@ static bool gl3_frame(void *data, const void *frame,
    unsigned xr_ui_dims                     = 0;
 #endif
    bool views_per_eye                      = false;
+   /* UI layers drawn in another window, VIDEO_WINDOW_UI_BIT()s */
+   unsigned window_ui_away                 = 0;
+#ifdef GL3_WINDOWS
+   bool window_ui_main                     = false;
+#endif
+   bool menu_here;
+   bool notes_here;
+#ifdef HAVE_OVERLAY
+   bool overlay_away;
+#endif
    gl3_t *gl                               = (gl3_t*)data;
    unsigned width                          = VIDEO_SCALE_W(video_info->dims);
    unsigned height                         = VIDEO_SCALE_H(video_info->dims);
@@ -7642,6 +8307,23 @@ static bool gl3_frame(void *data, const void *frame,
    if (xr_eyes)
       xr_views |= (1u << video_info->headset_eye[0])
                 | (1u << video_info->headset_eye[1]);
+#endif
+#ifdef GL3_WINDOWS
+   /* Not from the BFI light dupes */
+   if (     (video_info->windows || gl->windows.held.live
+            || gl->windows.held.failed || gl->windows.held.closed)
+         && !(gl->flags & GL3_FLAG_FRAME_DUPE_LOCK))
+      gl3_windows_prepare(gl, video_info);
+   window_ui_away = gl3_window_ui_prepare(gl, video_info, msg,
+         &window_ui_main);
+#endif
+   menu_here    = !(window_ui_away
+         & VIDEO_WINDOW_UI_BIT(VIDEO_WINDOW_UI_MENU));
+   notes_here   = !(window_ui_away
+         & VIDEO_WINDOW_UI_BIT(VIDEO_WINDOW_UI_NOTIFICATIONS));
+#ifdef HAVE_OVERLAY
+   overlay_away = (window_ui_away
+         & VIDEO_WINDOW_UI_BIT(VIDEO_WINDOW_UI_OVERLAY)) ? true : false;
 #endif
 #ifdef HAVE_SLANG
    views = gl3_views_setup(gl, video_info, frame, &texture,
@@ -8050,15 +8732,17 @@ static bool gl3_frame(void *data, const void *frame,
    /* A failed size stays latched until the layer changes size. */
    if (frame && !ui_layer_dims)
       gl3_vv_target_drop(gl, &gl->views.ui_target, &gl->views.ui);
-   views_ui_menu = (gl->flags & GL3_FLAG_MENU_TEXTURE_ENABLE) ? true : false;
+   views_ui_menu = menu_here
+      && (gl->flags & GL3_FLAG_MENU_TEXTURE_ENABLE);
 #ifdef HAVE_GL3_XR
    /* Edit mode moves the menu's quad: it stays up, empty. */
    if (xr_draw && video_info->headset_editing)
       views_ui_menu = true;
 #endif
    views_ui = VIDEO_VIEWS_UI_WANTED(ui_layer_dims,
-         views_ui_menu, msg, statistics_show,
-         video_info->widgets_visible)
+         views_ui_menu, notes_here ? msg : NULL,
+         notes_here && statistics_show,
+         notes_here && video_info->widgets_visible)
       && gl3_vv_target_ensure(gl, &gl->views.ui_target, &gl->views.ui,
             ui_layer_dims);
 #endif
@@ -8067,7 +8751,7 @@ static bool gl3_frame(void *data, const void *frame,
     * layer a headset shows. */
 #ifdef HAVE_OVERLAY
    if (     (gl->flags & GL3_FLAG_OVERLAY_ENABLE) && overlay_behind_menu
-         && !views_per_eye)
+         && !views_per_eye && !overlay_away)
       gl3_render_overlay(gl, width, height);
 #endif
 
@@ -8083,11 +8767,14 @@ static bool gl3_frame(void *data, const void *frame,
 #if defined(HAVE_MENU)
    if (gl->flags & GL3_FLAG_MENU_TEXTURE_ENABLE)
    {
-      menu_driver_frame(menu_is_alive, video_info);
-      if (gl->menu_texture)
-         gl3_draw_menu_texture(gl, width, height);
+      if (menu_here)
+      {
+         menu_driver_frame(menu_is_alive, video_info);
+         if (gl->menu_texture)
+            gl3_draw_menu_texture(gl, width, height);
+      }
    }
-   else if (statistics_show)
+   else if (statistics_show && notes_here)
    {
       if (osd_params)
          font_driver_render_msg(gl, stat_text, video_info->stat_text_len,
@@ -8097,7 +8784,7 @@ static bool gl3_frame(void *data, const void *frame,
 
 #ifdef HAVE_OVERLAY
    if (     (gl->flags & GL3_FLAG_OVERLAY_ENABLE) && !overlay_behind_menu
-         && !views_per_eye
+         && !views_per_eye && !overlay_away
 #ifdef HAVE_SLANG
          && !views_ui
 #endif
@@ -8105,13 +8792,15 @@ static bool gl3_frame(void *data, const void *frame,
       gl3_render_overlay(gl, width, height);
 #endif
 
+   if (notes_here)
+   {
 #ifdef HAVE_GFX_WIDGETS
-   if (widgets_active)
-      gfx_widgets_frame(video_info);
+      if (widgets_active)
+         gfx_widgets_frame(video_info);
 #endif
-
-   if (msg && *msg)
-      font_driver_render_msg(gl, msg, strlen(msg), NULL, NULL);
+      if (msg && *msg)
+         font_driver_render_msg(gl, msg, strlen(msg), NULL, NULL);
+   }
 
 #ifdef HAVE_SLANG
    if (views_ui)
@@ -8125,9 +8814,15 @@ static bool gl3_frame(void *data, const void *frame,
    }
 #ifdef HAVE_OVERLAY
    if (     (gl->flags & GL3_FLAG_OVERLAY_ENABLE) && !overlay_behind_menu
-         && !views_per_eye && views_ui)
+         && !views_per_eye && views_ui && !overlay_away)
       gl3_render_overlay(gl, width, height);
 #endif
+#endif
+
+#ifdef GL3_WINDOWS
+   /* The window UI layers no window of screens drew */
+   if (gl->windows.ui_window || window_ui_main)
+      gl3_windows_ui(gl, video_info, window_ui_main);
 #endif
 
    /* scRGB output: everything above rendered into the SDR offscreen;
@@ -8465,7 +9160,14 @@ static uint32_t gl3_get_flags(void *data)
    if (gl && retro_atomic_load_acquire_int(&gl->scrgb.active_published))
       BIT32_SET(flags, GFX_CTX_FLAGS_SCREEN_10BPC_SOURCE);
    if (gl && retro_atomic_load_acquire_int(&gl->views.allowed))
+   {
       BIT32_SET(flags, GFX_CTX_FLAGS_VIDEO_VIEWS);
+#ifdef GL3_WINDOWS
+      /* The context can make screens windows of their own */
+      if (gl->ctx_driver && video_windows_usable(gl->ctx_driver->windows))
+         BIT32_SET(flags, GFX_CTX_FLAGS_VIDEO_WINDOWS);
+#endif
+   }
    if (gl && retro_atomic_load_acquire_int(&gl->views.fallback))
       BIT32_SET(flags, GFX_CTX_FLAGS_VIDEO_VIEWS_FALLBACK);
 #endif

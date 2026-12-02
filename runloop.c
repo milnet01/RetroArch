@@ -20,6 +20,7 @@
  */
 
 #include <memory/mem_stats.h>
+#include <memory/memdesc.h>
 #include "input/input_driver.h"
 #ifdef HAVE_OPENXR
 #include "input/common/input_openxr.h"
@@ -93,6 +94,7 @@
 #include <retro_assert.h>
 #include <queues/message_queue.h>
 #include <lists/dir_list.h>
+#include <time/rtime.h>
 #ifdef __MACH__
 #include <TargetConditionals.h>
 #endif
@@ -176,6 +178,7 @@ bool android_get_vfs_authorized_locations(
 #include "menu/menu_driver.h"
 #include "menu/menu_input.h"
 #include "menu/menu_setting.h"
+#include "menu/menu_timedate.h"
 #endif
 
 #if defined(HAVE_CG) || defined(HAVE_GLSL) || defined(HAVE_SLANG) || defined(HAVE_HLSL)
@@ -442,6 +445,9 @@ static void runloop_game_ai_think_cb(void *userdata,
 #endif
 
 static runloop_state_t runloop_state;
+/* What the memory map's generation is set from: counts on across every
+ * map and every core, so no two maps ever share a generation */
+static unsigned runloop_mmap_generation;
 
 /* Defined here, before its first user: the SET_MESSAGE_EXT STATUS
  * path in the environment callback defers through this machinery,
@@ -1706,111 +1712,6 @@ static void libretro_log_shadow(
 static const retro_log_printf_t libretro_log_slot[CORE_INSTANCE_SLOTS] =
    CORE_INSTANCE_SLOT_TABLE(libretro_log_cb, libretro_log_shadow);
 
-static size_t mmap_add_bits_down(size_t n)
-{
-   n |= n >>  1;
-   n |= n >>  2;
-   n |= n >>  4;
-   n |= n >>  8;
-   n |= n >> 16;
-   /* Only compiled on 64-bit targets; avoids a runtime branch per call */
-#if SIZE_MAX > 0xFFFFFFFFUL
-   n |= n >> 32;
-#endif
-   return n;
-}
-
-static size_t mmap_inflate(size_t addr, size_t mask)
-{
-   while (mask)
-   {
-      size_t tmp = (mask - 1) & ~mask;
-
-      /* to put in an 1 bit instead, OR in tmp+1 */
-      addr       = ((addr & ~tmp) << 1) | (addr & tmp);
-      mask       = mask & (mask - 1);
-   }
-
-   return addr;
-}
-
-static size_t mmap_reduce(size_t addr, size_t mask)
-{
-   while (mask)
-   {
-      size_t tmp = (mask - 1) & ~mask;
-      addr       = (addr & tmp) | ((addr >> 1) & ~tmp);
-      mask       = (mask & (mask - 1)) >> 1;
-   }
-
-   return addr;
-}
-
-static size_t mmap_highest_bit(size_t n)
-{
-   n = mmap_add_bits_down(n);
-   return n ^ (n >> 1);
-}
-
-static bool mmap_preprocess_descriptors(
-      rarch_memory_descriptor_t *first, unsigned count)
-{
-   size_t                      top_addr = 1;
-   rarch_memory_descriptor_t *desc      = NULL;
-   const rarch_memory_descriptor_t *end = first + count;
-   size_t             highest_reachable = 0;
-
-   for (desc = first; desc < end; desc++)
-   {
-      if (desc->core.select != 0)
-         top_addr |= desc->core.select;
-      else
-         top_addr |= desc->core.start + desc->core.len - 1;
-   }
-
-   top_addr = mmap_add_bits_down(top_addr);
-
-   for (desc = first; desc < end; desc++)
-   {
-      if (desc->core.select == 0)
-      {
-         if (desc->core.len == 0)
-            return false;
-
-         if ((desc->core.len & (desc->core.len - 1)) != 0)
-            return false;
-
-         desc->core.select = top_addr
-            & ~mmap_inflate(mmap_add_bits_down(desc->core.len - 1),
-               desc->core.disconnect);
-      }
-
-      if (desc->core.len == 0)
-         desc->core.len = mmap_add_bits_down(
-               mmap_reduce(top_addr & ~desc->core.select,
-                  desc->core.disconnect)) + 1;
-
-      if (desc->core.start & ~desc->core.select)
-         return false;
-
-      highest_reachable = mmap_inflate(desc->core.len - 1,
-            desc->core.disconnect);
-
-      /* Disconnect unselected bits that are too high to ever
-       * index into the core's buffer. Higher addresses will
-       * repeat / mirror the buffer as long as they match select */
-      while (mmap_highest_bit(top_addr
-               & ~desc->core.select
-               & ~desc->core.disconnect) >
-                mmap_highest_bit(highest_reachable))
-         desc->core.disconnect |= mmap_highest_bit(top_addr
-               & ~desc->core.select
-               & ~desc->core.disconnect);
-   }
-
-   return true;
-}
-
 static void runloop_deinit_core_options(
       bool game_options_active,
       const char *path_core_options,
@@ -1872,6 +1773,7 @@ static void runloop_deinit_core_options(
 
    if (core_options)
       core_option_manager_free(core_options);
+   ui_companion_driver_notify_core_options();
 }
 
 static bool validate_per_core_options(char *s,
@@ -2042,6 +1944,7 @@ static core_option_manager_t *runloop_init_core_options(
 {
    char options_path[PATH_MAX_LENGTH];
    char src_options_path[PATH_MAX_LENGTH];
+   core_option_manager_t *opt = NULL;
    /* Ensure these are NULL-terminated */
    options_path[0]     = '\0';
    src_options_path[0] = '\0';
@@ -2052,11 +1955,11 @@ static core_option_manager_t *runloop_init_core_options(
          path_core_options,
          options_path, sizeof(options_path),
          src_options_path, sizeof(src_options_path));
-   if (*options_path)
-      return core_option_manager_new(options_path,
-            src_options_path, options_v2,
-            categories_enabled);
-   return NULL;
+   if (*options_path && (opt = core_option_manager_new(options_path,
+               src_options_path, options_v2,
+               categories_enabled)))
+      ui_companion_driver_notify_core_options();
+   return opt;
 }
 
 static core_option_manager_t *runloop_init_core_variables(
@@ -2067,6 +1970,7 @@ static core_option_manager_t *runloop_init_core_variables(
 {
    char options_path[PATH_MAX_LENGTH];
    char src_options_path[PATH_MAX_LENGTH];
+   core_option_manager_t *opt = NULL;
 
    /* Ensure these are NULL-terminated */
    options_path[0]     = '\0';
@@ -2080,9 +1984,10 @@ static core_option_manager_t *runloop_init_core_variables(
          options_path, sizeof(options_path),
          src_options_path, sizeof(src_options_path));
 
-   if (*options_path)
-      return core_option_manager_new_vars(options_path, src_options_path, vars);
-   return NULL;
+   if (*options_path && (opt = core_option_manager_new_vars(options_path,
+               src_options_path, vars)))
+      ui_companion_driver_notify_core_options();
+   return opt;
 }
 
 static void runloop_core_msg_queue_push(
@@ -3992,28 +3897,44 @@ bool runloop_environment_inst(unsigned slot, unsigned cmd, void *data)
          if (sys_info)
          {
             size_t i;
-            const struct retro_memory_map *mmaps   =
+            const struct retro_memory_map *mmaps        =
                   (const struct retro_memory_map*)data;
-            rarch_memory_descriptor_t *descriptors = NULL;
-            unsigned int log_level                 = settings->uints.libretro_log_level;
+            struct retro_memory_descriptor *descriptors =
+                  sys_info->mmaps.descriptors;
+            unsigned count                              = mmaps->num_descriptors;
+            unsigned int log_level                      = settings->uints.libretro_log_level;
 
             RARCH_LOG("[Environ] SET_MEMORY_MAPS.\n");
 
-            free((void*)sys_info->mmaps.descriptors);
-            sys_info->mmaps.descriptors     = 0;
-            sys_info->mmaps.num_descriptors = 0;
+            sys_info->mmaps.generation = ++runloop_mmap_generation;
 
-            if (!(descriptors = (rarch_memory_descriptor_t*)calloc(mmaps->num_descriptors,
-                  sizeof(*descriptors))))
-               return false;
+            /* A map of the same size is completed in the array the last
+             * one used; preprocessing rewrites descriptors, so the core's
+             * own array cannot be lent */
+            if (count != sys_info->mmaps.num_descriptors)
+            {
+               free(descriptors);
+               descriptors                     = NULL;
+               sys_info->mmaps.descriptors     = NULL;
+               sys_info->mmaps.num_descriptors = 0;
+               if (count)
+               {
+                  if (count > (size_t)-1 / sizeof(*descriptors))
+                     return false;
+                  if (!(descriptors = (struct retro_memory_descriptor*)
+                           malloc(count * sizeof(*descriptors))))
+                     return false;
+               }
+            }
+
+            if (count)
+               memcpy(descriptors, mmaps->descriptors,
+                     count * sizeof(*descriptors));
 
             sys_info->mmaps.descriptors     = descriptors;
-            sys_info->mmaps.num_descriptors = mmaps->num_descriptors;
+            sys_info->mmaps.num_descriptors = count;
 
-            for (i = 0; i < mmaps->num_descriptors; i++)
-               sys_info->mmaps.descriptors[i].core = mmaps->descriptors[i];
-
-            mmap_preprocess_descriptors(descriptors, mmaps->num_descriptors);
+            memdesc_preprocess(descriptors, count);
 
 #ifdef HAVE_CHEEVOS
             rcheevos_refresh_memory();
@@ -4037,37 +3958,37 @@ bool runloop_environment_inst(unsigned slot, unsigned cmd, void *data)
             for (i = 0; i < sys_info->mmaps.num_descriptors; i++)
             {
                char flags[7];
-               const rarch_memory_descriptor_t *desc =
+               const struct retro_memory_descriptor *desc =
                   &sys_info->mmaps.descriptors[i];
 
                flags[0]    = 'M';
-               if (     (desc->core.flags & RETRO_MEMDESC_MINSIZE_8) == RETRO_MEMDESC_MINSIZE_8)
+               if (     (desc->flags & RETRO_MEMDESC_MINSIZE_8) == RETRO_MEMDESC_MINSIZE_8)
                   flags[1] = '8';
-               else if ((desc->core.flags & RETRO_MEMDESC_MINSIZE_4) == RETRO_MEMDESC_MINSIZE_4)
+               else if ((desc->flags & RETRO_MEMDESC_MINSIZE_4) == RETRO_MEMDESC_MINSIZE_4)
                   flags[1] = '4';
-               else if ((desc->core.flags & RETRO_MEMDESC_MINSIZE_2) == RETRO_MEMDESC_MINSIZE_2)
+               else if ((desc->flags & RETRO_MEMDESC_MINSIZE_2) == RETRO_MEMDESC_MINSIZE_2)
                   flags[1] = '2';
                else
                   flags[1] = '1';
 
                flags[2] = 'A';
-               if (     (desc->core.flags & RETRO_MEMDESC_ALIGN_8) == RETRO_MEMDESC_ALIGN_8)
+               if (     (desc->flags & RETRO_MEMDESC_ALIGN_8) == RETRO_MEMDESC_ALIGN_8)
                   flags[3] = '8';
-               else if ((desc->core.flags & RETRO_MEMDESC_ALIGN_4) == RETRO_MEMDESC_ALIGN_4)
+               else if ((desc->flags & RETRO_MEMDESC_ALIGN_4) == RETRO_MEMDESC_ALIGN_4)
                   flags[3] = '4';
-               else if ((desc->core.flags & RETRO_MEMDESC_ALIGN_2) == RETRO_MEMDESC_ALIGN_2)
+               else if ((desc->flags & RETRO_MEMDESC_ALIGN_2) == RETRO_MEMDESC_ALIGN_2)
                   flags[3] = '2';
                else
                   flags[3] = '1';
 
-               flags[4] = (desc->core.flags & RETRO_MEMDESC_BIGENDIAN) ? 'B' : 'b';
-               flags[5] = (desc->core.flags & RETRO_MEMDESC_CONST)     ? 'C' : 'c';
+               flags[4] = (desc->flags & RETRO_MEMDESC_BIGENDIAN) ? 'B' : 'b';
+               flags[5] = (desc->flags & RETRO_MEMDESC_CONST)     ? 'C' : 'c';
                flags[6] = 0;
 
                RARCH_DBG("%03u %s %p %08X %08X %08X %08X %08X %s\n",
-                     i + 1, flags, desc->core.ptr, desc->core.offset, desc->core.start,
-                     desc->core.select, desc->core.disconnect, desc->core.len,
-                     desc->core.addrspace ? desc->core.addrspace : "");
+                     i + 1, flags, desc->ptr, desc->offset, desc->start,
+                     desc->select, desc->disconnect, desc->len,
+                     desc->addrspace ? desc->addrspace : "");
             }
          }
          else
@@ -5716,6 +5637,7 @@ void runloop_system_info_free(void)
 
    sys_info->mmaps.descriptors                        = NULL;
    sys_info->mmaps.num_descriptors                    = 0;
+   sys_info->mmaps.generation                         = ++runloop_mmap_generation;
 
 #ifdef HAVE_MENU
    /* The menu's lists name the core (Unload Core, the Quick Menu):
@@ -6789,6 +6711,11 @@ void runloop_set_frame_limit(
       const struct retro_system_av_info *av_info,
       float fastforward_ratio)
 {
+#ifdef HAVE_CHEEVOS
+   if (fastforward_ratio < 1.0f && rcheevos_hardcore_active())
+      fastforward_ratio = 0.0f; /* force into "< 0.1f" check on next line */
+#endif
+
    if (fastforward_ratio < 0.1f)
    {
       runloop_state.frame_limit_minimum_time    = 0;
@@ -7531,6 +7458,7 @@ bool core_options_create_override(bool game_specific)
    }
 
    config_file_free(conf);
+   ui_companion_driver_notify_core_options();
    return true;
 
 error:
@@ -7697,6 +7625,7 @@ bool core_options_remove_override(bool game_specific)
    if (conf)
       config_file_free(conf);
 
+   ui_companion_driver_notify_core_options();
    return true;
 
 error:
@@ -8310,6 +8239,68 @@ static VIDEO_NOINLINE void runloop_rewind_init_pending(
 }
 #endif
 
+/* Appends " (<date>)" holding the slot's save state modification time,
+ * in the menu's date/time style; appends nothing for an empty slot.
+ * A time-only style still gets the date, which is what tells slots
+ * apart. */
+static VIDEO_NOINLINE size_t runloop_state_slot_append_date(
+      char *s, size_t len, const char *name_savestate, int state_slot,
+      const settings_t *settings)
+{
+   char path[PATH_MAX_LENGTH];
+   char date[64];
+   struct tm tm_;
+   int64_t mtime;
+   time_t t;
+   size_t _len;
+
+   if (     !runloop_savestate_name_slot_path(path, sizeof(path),
+               name_savestate, state_slot)
+         || !path_get_mtime(path, &mtime))
+      return 0;
+
+   t = (time_t)mtime;
+   if (!rtime_localtime(&t, &tm_))
+      return 0;
+
+#ifdef HAVE_MENU
+   {
+      unsigned style = settings->uints.menu_timedate_style;
+      switch (style)
+      {
+         case MENU_TIMEDATE_STYLE_HMS:
+            style = MENU_TIMEDATE_STYLE_YMD_HMS;
+            break;
+         case MENU_TIMEDATE_STYLE_HM:
+            style = MENU_TIMEDATE_STYLE_YMD_HM;
+            break;
+         case MENU_TIMEDATE_STYLE_HMS_AMPM:
+            style = MENU_TIMEDATE_STYLE_YMD_HMS_AMPM;
+            break;
+         case MENU_TIMEDATE_STYLE_HM_AMPM:
+            style = MENU_TIMEDATE_STYLE_YMD_HM_AMPM;
+            break;
+         default:
+            break;
+      }
+      _len = menu_timedate_format(date, sizeof(date), style,
+            settings->uints.menu_timedate_date_separator, &tm_);
+   }
+#else
+   (void)settings;
+   _len = strftime(date, sizeof(date), "%Y-%m-%d %H:%M:%S", &tm_);
+#endif
+
+   if (!_len || len < _len + 4)
+      return 0;
+   s[0]  = ' ';
+   s[1]  = '(';
+   memcpy(s + 2, date, _len);
+   s[_len + 2] = ')';
+   s[_len + 3] = '\0';
+   return _len + 3;
+}
+
 static enum runloop_state_enum runloop_check_state(
       input_driver_state_t *input_st,
       audio_driver_state_t *audio_st,
@@ -8352,6 +8343,7 @@ static enum runloop_state_enum runloop_check_state(
    bool widgets_active                 = p_dispwidget->active;
 #endif
 #ifdef HAVE_CHEEVOS
+   static bool old_hardcore_active     = false;
    bool cheevos_hardcore_active        = false;
 #endif
 
@@ -9152,7 +9144,7 @@ static enum runloop_state_enum runloop_check_state(
          /* a MENU request's action, run as the menu's own input is */
          action = (enum menu_action)command_menu_action(action);
 #endif
-#if defined(HAVE_VIDEO_WINDOWS) && !defined(ANDROID)
+#if defined(HAVE_VIDEO_WINDOWS) && !defined(VIDEO_WINDOWS_PLACED)
          /* Here, before the menu iterates: a redraw asked for from the
           * frame is cleared when the menu's texture goes up */
          menu_setting_video_screen_windows_moved();
@@ -9343,7 +9335,7 @@ static enum runloop_state_enum runloop_check_state(
 
    /* Check fullscreen hotkey: a screen's own window with the keyboard
     * focus toggles its own Fullscreen, else the main window toggles */
-#if defined(HAVE_VIDEO_WINDOWS) && !defined(ANDROID)
+#if defined(HAVE_VIDEO_WINDOWS) && !defined(VIDEO_WINDOWS_PLACED)
    HOTKEY_CHECK(RARCH_FULLSCREEN_TOGGLE_KEY, CMD_EVENT_FULLSCREEN_TOGGLE,
          !video_driver_window_fullscreen_toggle(), NULL);
 #else
@@ -9435,6 +9427,18 @@ static enum runloop_state_enum runloop_check_state(
    /* Make sure not to evaluate this before calling menu_driver_iterate
     * as that may change its value */
    cheevos_hardcore_active = rcheevos_hardcore_active();
+
+   /* Hardcore begins or ends on its own schedule (the game's
+    * achievements load in the background), while a fast-forward keeps
+    * the limit it was engaged with: set it again, so a ratio below 1x
+    * is lifted for as long as hardcore holds. Paused, unpausing sets it. */
+   if (cheevos_hardcore_active != old_hardcore_active)
+   {
+      old_hardcore_active = cheevos_hardcore_active;
+      if (     (runloop_st->flags & RUNLOOP_FLAG_FASTMOTION)
+            && !runloop_paused)
+         command_event(CMD_EVENT_SET_FRAME_LIMIT, NULL);
+   }
 
    if (!cheevos_hardcore_active)
 #endif
@@ -9927,26 +9931,38 @@ static enum runloop_state_enum runloop_check_state(
 
       if (check)
       {
-         size_t _len;
+         size_t _len, date_len;
          char msg[128];
 
          configuration_set_int(settings, settings->ints.state_slot, state_slot);
          _len  = strlcpy(msg, msg_hash_to_str(MSG_STATE_SLOT), sizeof(msg));
          _len += snprintf(msg + _len, sizeof(msg) - _len, ": %d", state_slot);
+         if (_len >= sizeof(msg))
+            _len = sizeof(msg) - 1;
+         date_len = runloop_state_slot_append_date(msg + _len,
+               sizeof(msg) - _len, runloop_st->name.savestate,
+               state_slot, settings);
+         _len    += date_len;
 
 #ifdef HAVE_GFX_WIDGETS
 #ifdef HAVE_SCREENSHOTS
          if (dispwidget_get_ptr()->active && settings->bools.savestate_thumbnail_enable)
          {
             char path[PATH_MAX_LENGTH];
+            char slot[16];
+            size_t slot_len;
 
             gfx_savestate_thumbnail_get_path(path, sizeof(path),
                   runloop_st->name.savestate, state_slot);
 
             if (state_slot < 0)
-               snprintf(msg, sizeof(msg), "%s", "Auto");
+               slot_len = strlcpy(slot, "Auto", sizeof(slot));
             else
-               snprintf(msg, sizeof(msg), "%d", state_slot);
+               slot_len = snprintf(slot, sizeof(slot), "%d", state_slot);
+
+            /* The caption is the slot followed by the date already in msg */
+            memmove(msg + slot_len, msg + _len - date_len, date_len + 1);
+            memcpy(msg, slot, slot_len);
 
             gfx_widget_state_slot_show(dispwidget_get_ptr(), msg, path);
          }

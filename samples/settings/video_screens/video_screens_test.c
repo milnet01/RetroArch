@@ -1,5 +1,9 @@
 /* Exercises indexed XR settings and the screens' own windows through
  * shipping configuration and video objects. */
+/* HAVE_XCB and the like are config.h's, not the command line's */
+#ifdef HAVE_CONFIG_H
+#include "config.h"
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1728,6 +1732,96 @@ static void window_test_display(video_window_display_t *d,
    strlcpy(d->name, name, sizeof(d->name));
 }
 
+#ifdef HAVE_OVERLAY
+/* Desktop, Overlay on Touch Screen: the overlay goes across Game Screen
+ * 2's own window on the other touch monitor, waits for it to draw, and
+ * then its touches are the overlay's; not to a monitor without touch,
+ * nor with the setting off or no overlay up */
+static void test_window_overlay_desktop(void)
+{
+   static input_overlay_t ol;
+   static struct overlay page;
+   video_window_display_t monitors[2];
+   video_views_layout_t layout;
+   video_driver_state_t *video_st = video_state_get_ptr();
+   settings_t *settings           = config_get_ptr();
+   input_driver_state_t *input_st = input_state_get_ptr();
+   input_overlay_t *saved_ol      = input_st->overlay_ptr;
+   bool saved_touch               = settings->bools.input_overlay_touch_screen;
+   unsigned overlay_bit           = VIDEO_WINDOW_UI_BIT(VIDEO_WINDOW_UI_OVERLAY);
+
+   window_test_begin();
+   window_test_flags = (1u << GFX_CTX_FLAGS_VIDEO_VIEWS)
+                     | (1u << GFX_CTX_FLAGS_VIDEO_WINDOWS);
+   settings->bools.video_windows_enable       = true;
+   settings->bools.input_overlay_touch_screen = true;
+   settings->arrays.video_screen_display[1][0] = '\0';
+   memset(&ol, 0, sizeof(ol));
+   ol.flags                = INPUT_OVERLAY_ALIVE | INPUT_OVERLAY_ENABLE;
+   ol.active               = &page;
+   input_st->overlay_ptr   = &ol;
+   /* Two touch panels, RetroArch on the upper */
+   window_test_display(&monitors[0], 1, VIDEO_WINDOW_CONNECTION_UNKNOWN,
+         true, "\\\\.\\DISPLAY1");
+   window_test_display(&monitors[1], 2, VIDEO_WINDOW_CONNECTION_UNKNOWN,
+         false, "\\\\.\\DISPLAY2");
+   monitors[0].monitor = monitors[1].monitor = true;
+   monitors[0].touch   = monitors[1].touch   = true;
+   monitors[0].dims    = monitors[1].dims    = VIDEO_SCALE_PACK(2880, 1800);
+   monitors[1].pos     = VIDEO_POS_PACK(0, 1800);
+   video_driver_publish_window_displays(monitors, 2);
+   window_test_run();
+   CHECK(window_test_seen.plan.separate_mask == 2u);
+   CHECK(window_test_seen.window_ui[1] == overlay_bit);
+   /* Not drawn yet: it waits, and its touches are not the overlay's;
+    * a snapshot carries the targets the frame was laid out with, so
+    * the next one has it */
+   CHECK(video_st->windows_ui[VIDEO_WINDOW_UI_OVERLAY].window == 1);
+   CHECK(video_st->windows_ui[VIDEO_WINDOW_UI_OVERLAY].wait);
+   CHECK(!video_driver_overlay_on_touch_screen());
+   CHECK(window_test_seen.ui[VIDEO_WINDOW_UI_MENU].window == 0);
+   /* It drew: at its client size, and the touches are the overlay's */
+   video_driver_window_layout_screens(&window_test_seen, 2u,
+         VIDEO_SCALE_PACK(2880, 1800), &layout);
+   video_driver_publish_window_layout(1, 9, 0, &layout,
+         &window_test_seen.core, window_test_seen.core_dims,
+         VIDEO_SCALE_PACK(2880, 1800));
+   window_test_run();
+   CHECK(window_test_seen.ui[VIDEO_WINDOW_UI_OVERLAY].window == 1);
+   CHECK(!video_st->windows_ui[VIDEO_WINDOW_UI_OVERLAY].wait);
+   CHECK(video_st->windows_ui[VIDEO_WINDOW_UI_OVERLAY].dims
+         == VIDEO_SCALE_PACK(2880, 1800));
+   CHECK(video_driver_overlay_on_touch_screen());
+   /* The other panel takes no touch: the main window keeps it */
+   monitors[1].touch = false;
+   video_driver_publish_window_displays(monitors, 2);
+   window_test_run();
+   CHECK(!window_test_seen.window_ui[1]);
+   CHECK(!video_st->windows_ui[VIDEO_WINDOW_UI_OVERLAY].window);
+   CHECK(!video_driver_overlay_on_touch_screen());
+   monitors[1].touch = true;
+   video_driver_publish_window_displays(monitors, 2);
+   /* The setting off, or no overlay up: the main window's */
+   window_test_run();
+   CHECK(video_st->windows_ui[VIDEO_WINDOW_UI_OVERLAY].window == 1);
+   settings->bools.input_overlay_touch_screen = false;
+   window_test_run();
+   CHECK(!video_st->windows_ui[VIDEO_WINDOW_UI_OVERLAY].window);
+   settings->bools.input_overlay_touch_screen = true;
+   window_test_run();
+   CHECK(video_st->windows_ui[VIDEO_WINDOW_UI_OVERLAY].window == 1);
+   ol.flags &= ~INPUT_OVERLAY_ENABLE;
+   window_test_run();
+   CHECK(!video_st->windows_ui[VIDEO_WINDOW_UI_OVERLAY].window);
+
+   video_driver_publish_window_layout(1, 0, 0, NULL, NULL, 0, 0);
+   video_driver_publish_window_displays(NULL, 0);
+   input_st->overlay_ptr                      = saved_ol;
+   settings->bools.input_overlay_touch_screen = saved_touch;
+   window_test_end();
+}
+#endif
+
 /* The frame's snapshot of the screens' windows, and the main window's
  * layout without the screens that have windows of their own */
 static void test_window_frame(void)
@@ -2245,6 +2339,30 @@ static void test_window_displays(void)
    CHECK(window_test_seen.window_screens[1] == 2u);
    CHECK(window_test_displays(got, VIDEO_WINDOW_DISPLAYS_MAX)
          == 0);
+
+   /* Both: Game Screen 2 on Screen-2 and in the main window too, laid
+    * out there with Game Screen 1 */
+   displays[1].on = true;
+   video_driver_publish_window_displays(displays, 2);
+   window_test_run();
+   {
+      settings_t *settings = config_get_ptr();
+      strlcpy(settings->arrays.video_screen_display[1],
+            VIDEO_WINDOW_DISPLAY_BOTH,
+            sizeof(settings->arrays.video_screen_display[1]));
+      video_driver_edit_window(1);
+      window_test_run();
+      CHECK(window_test_seen.display == 2);
+      CHECK(window_test_seen.plan.separate_mask == 2u);
+      CHECK(window_test_seen.plan.main_mask == 3u);
+      CHECK(window_test_seen.window_screens[1] == 2u);
+      CHECK(window_test_placements() == 2);
+      settings->arrays.video_screen_display[1][0] = '\0';
+      video_driver_edit_window(1);
+      window_test_run();
+      CHECK(window_test_seen.plan.main_mask == 1u);
+      CHECK(window_test_placements() == 1);
+   }
    window_test_end();
 }
 
@@ -4530,16 +4648,21 @@ static void test_window_menu_display(void)
    CHECK(row->type == ST_STRING_OPTIONS);
    CHECK(row->value.target.string == picked);
 
-   /* Nothing published on the desktop: Auto, Main Window and Off */
+   /* Nothing published on the desktop: Auto, Main Window, Both and
+    * Off */
    video_driver_publish_window_displays(displays, 0);
    menu_setting_video_screen_display_values();
-   CHECK(string_is_equal(row->aux.values, "|main|off"));
+   CHECK(string_is_equal(row->aux.values, "|main|both|off"));
    row->actions->repr(row, s, sizeof(s));
    CHECK(string_is_equal(s, "Auto"));
    CHECK(row->actions->right(row, 0, false) == 0);
    CHECK(string_is_equal(picked, VIDEO_WINDOW_DISPLAY_MAIN));
    row->actions->repr(row, s, sizeof(s));
    CHECK(string_is_equal(s, "Main Window"));
+   CHECK(row->actions->right(row, 0, false) == 0);
+   CHECK(string_is_equal(picked, VIDEO_WINDOW_DISPLAY_BOTH));
+   row->actions->repr(row, s, sizeof(s));
+   CHECK(string_is_equal(s, "Both"));
    CHECK(row->actions->right(row, 0, false) == 0);
    CHECK(string_is_equal(picked, VIDEO_WINDOW_DISPLAY_OFF));
    row->actions->repr(row, s, sizeof(s));
@@ -4556,7 +4679,7 @@ static void test_window_menu_display(void)
    video_driver_publish_window_displays(displays, 3);
    menu_setting_video_screen_display_values();
    CHECK(string_is_equal(row->aux.values,
-            "|Built-in Screen|Screen-2|DP Screen|off"));
+            "|Built-in Screen|Screen-2|DP Screen|both|off"));
    CHECK(row->actions->right(row, 0, false) == 0);
    CHECK(string_is_equal(picked, "Built-in Screen"));
    row->actions->repr(row, s, sizeof(s));
@@ -4574,11 +4697,15 @@ static void test_window_menu_display(void)
    row->actions->repr(row, s, sizeof(s));
    CHECK(string_is_equal(s, "Display: DP Screen (DELL U2720Q)"));
    CHECK(row->actions->right(row, 0, false) == 0);
+   CHECK(string_is_equal(picked, VIDEO_WINDOW_DISPLAY_BOTH));
+   CHECK(row->actions->right(row, 0, false) == 0);
    CHECK(string_is_equal(picked, VIDEO_WINDOW_DISPLAY_OFF));
    CHECK(row->actions->right(row, 0, false) == 0);
    CHECK(!picked[0]);
    CHECK(row->actions->left(row, 0, false) == 0);
    CHECK(string_is_equal(picked, VIDEO_WINDOW_DISPLAY_OFF));
+   CHECK(row->actions->left(row, 0, false) == 0);
+   CHECK(string_is_equal(picked, VIDEO_WINDOW_DISPLAY_BOTH));
    CHECK(row->actions->left(row, 0, false) == 0);
    CHECK(string_is_equal(picked, "DP Screen"));
 
@@ -4597,7 +4724,7 @@ static void test_window_menu_display(void)
    video_driver_publish_window_displays(displays, 3);
    menu_setting_video_screen_display_values();
    CHECK(string_is_equal(row->aux.values,
-            "|Built-in Screen|Screen-2|Screen-2 2|off"));
+            "|Built-in Screen|Screen-2|Screen-2 2|both|off"));
    strlcpy(picked, "Screen-2", 64);
    CHECK(row->actions->right(row, 0, false) == 0);
    CHECK(string_is_equal(picked, "Screen-2 2"));
@@ -4639,7 +4766,8 @@ static void test_window_menu_monitors(void)
    displays[0].monitor = displays[1].monitor = true;
    video_driver_publish_window_displays(displays, 2);
    menu_setting_video_screen_display_values();
-   CHECK(string_is_equal(row->aux.values, "|main|DP-1|Monitor 2|off"));
+   CHECK(string_is_equal(row->aux.values,
+            "|main|DP-1|Monitor 2|both|off"));
    CHECK(string_is_equal(menu->aux.values, "|DP-1|Monitor 2"));
    picked[0] = '\0';
    menu_st->flags &= ~(MENU_ST_FLAG_PREVENT_POPULATE
@@ -4658,6 +4786,8 @@ static void test_window_menu_monitors(void)
    CHECK(row->actions->right(row, 0, false) == 0);
    CHECK(string_is_equal(picked, "Monitor 2"));
    CHECK(row->actions->right(row, 0, false) == 0);
+   CHECK(string_is_equal(picked, VIDEO_WINDOW_DISPLAY_BOTH));
+   CHECK(row->actions->right(row, 0, false) == 0);
    CHECK(string_is_equal(picked, VIDEO_WINDOW_DISPLAY_OFF));
    CHECK(row->actions->right(row, 0, false) == 0);
    CHECK(!picked[0]);
@@ -4672,17 +4802,17 @@ static void test_window_menu_monitors(void)
    CHECK(menu->actions->right(menu, 0, false) == 0);
    CHECK(string_is_equal(menu->value.target.string, "DP-1"));
    menu->value.target.string[0] = '\0';
-   /* None listed on the desktop: Auto, Main Window, Off */
+   /* None listed on the desktop: Auto, Main Window, Both, Off */
    video_driver_publish_window_displays(displays, 0);
    menu_setting_video_screen_display_values();
-   CHECK(string_is_equal(row->aux.values, "|main|off"));
+   CHECK(string_is_equal(row->aux.values, "|main|both|off"));
    CHECK(string_is_equal(menu->aux.values, "|"));
    /* A monitor literally named "main" is not offered */
    strlcpy(displays[1].name, VIDEO_WINDOW_DISPLAY_MAIN,
          sizeof(displays[1].name));
    video_driver_publish_window_displays(displays, 2);
    menu_setting_video_screen_display_values();
-   CHECK(string_is_equal(row->aux.values, "|main|DP-1|off"));
+   CHECK(string_is_equal(row->aux.values, "|main|DP-1|both|off"));
    CHECK(string_is_equal(menu->aux.values, "|DP-1"));
    /* Every slot listed and the one chosen gone: left is Off, right is
     * Auto, not the last monitor */
@@ -4783,15 +4913,17 @@ static void test_window_menu_display_dropdown(void)
    if (!menu_st->driver_ctx)
       return;
 
-   /* Nothing published on the desktop: Auto, Main Window and Off */
+   /* Nothing published on the desktop: Auto, Main Window, Both and
+    * Off */
    video_driver_publish_window_displays(displays, 0);
    CHECK(window_display_ok(row) == 1);
-   CHECK(window_display_dropdown(&list, row) == 3);
-   if (list.size == 3)
+   CHECK(window_display_dropdown(&list, row) == 4);
+   if (list.size == 4)
    {
       CHECK(string_is_equal(list.list[0].path, "Auto"));
       CHECK(string_is_equal(list.list[1].path, "Main Window"));
-      CHECK(string_is_equal(list.list[2].path, "OFF"));
+      CHECK(string_is_equal(list.list[2].path, "Both"));
+      CHECK(string_is_equal(list.list[3].path, "OFF"));
       window_display_pick(&list, 1);
       CHECK(string_is_equal(picked, VIDEO_WINDOW_DISPLAY_MAIN));
       picked[0] = '\0';
@@ -4810,21 +4942,24 @@ static void test_window_menu_display_dropdown(void)
    video_driver_publish_window_displays(displays, 2);
    strlcpy(picked, "Screen-2", 64);
    CHECK(window_display_ok(row) == 1);
-   CHECK(window_display_dropdown(&list, row) == 4);
-   if (list.size == 4)
+   CHECK(window_display_dropdown(&list, row) == 5);
+   if (list.size == 5)
    {
       CHECK(string_is_equal(list.list[0].path, "Auto"));
       CHECK(string_is_equal(list.list[1].path,
                "Display: Built-in Screen (1920x1080)"));
       CHECK(string_is_equal(list.list[2].path,
                "Display: Screen-2 (AYN 1240x1080)"));
-      CHECK(string_is_equal(list.list[3].path, "OFF"));
+      CHECK(string_is_equal(list.list[3].path, "Both"));
+      CHECK(string_is_equal(list.list[4].path, "OFF"));
       cbs = (menu_file_list_cbs_t*)list.list[2].actiondata;
       CHECK(cbs && cbs->checked);
       CHECK(string_is_equal(picked, "Screen-2"));
       window_display_pick(&list, 1);
       CHECK(string_is_equal(picked, "Built-in Screen"));
       window_display_pick(&list, 3);
+      CHECK(string_is_equal(picked, VIDEO_WINDOW_DISPLAY_BOTH));
+      window_display_pick(&list, 4);
       CHECK(string_is_equal(picked, VIDEO_WINDOW_DISPLAY_OFF));
       window_display_pick(&list, 0);
       CHECK(!picked[0]);
@@ -7870,14 +8005,17 @@ static void native_w32_kept_thread(const char *ident,
  * driver's default one, as gl does */
 /* A window manager started beside the run frames the main window when
  * it comes up, moving it under the checks: wait for one to announce
- * itself first. Bare X goes on after the time limit. */
-static void native_wait_wm(void)
+ * itself first. Bare X goes on after the time limit. The connection
+ * is returned to be closed after the run (native_wm_done): closed
+ * here, it could be the server's last, and Xvfb resets with its last
+ * client gone, refusing the frontend's own connect while it does. */
+static void *native_wait_wm(void)
 {
 #ifdef HAVE_X11
    Display *dpy = XOpenDisplay(NULL);
    retro_time_t deadline;
    if (!dpy)
-      return;
+      return NULL;
    deadline = cpu_features_get_time_usec() + 5000000;
    for (;;)
    {
@@ -7900,7 +8038,17 @@ static void native_wait_wm(void)
       }
       retro_sleep(20);
    }
-   XCloseDisplay(dpy);
+   return dpy;
+#else
+   return NULL;
+#endif
+}
+
+static void native_wm_done(void *dpy)
+{
+#ifdef HAVE_X11
+   if (dpy)
+      XCloseDisplay((Display*)dpy);
 #endif
 }
 
@@ -7941,6 +8089,12 @@ static void test_window_native_lifecycle(const char *ident, bool core)
       CHECK(request.generation > previous);
       strlcpy(config_get_ptr()->arrays.video_context_driver, ident,
             sizeof(config_get_ptr()->arrays.video_context_driver));
+#if defined(NATIVE_SDL) && !defined(HAVE_SDL3)
+      /* The first core window asks for a debug context; ahead of the
+       * chain below, whose last else is the list's */
+      if (!restart && native_sdl_ident(ident))
+         video_driver_get_hw_context()->debug_context = core;
+#endif
 #if defined(HAVE_VULKAN) && defined(HAVE_X11) && defined(HAVE_XCB)
       /* Vulkan contexts are not on the GL list */
       if (strcmp(ident, "vk_x") == 0)
@@ -7971,11 +8125,6 @@ static void test_window_native_lifecycle(const char *ident, bool core)
       if (strcmp(ident, "d3d") == 0)
          ctx = native_w32_d3d_init(&ctx_data);
       else
-#endif
-#if defined(NATIVE_SDL) && !defined(HAVE_SDL3)
-      /* The first core window asks for a debug context */
-      if (!restart && native_sdl_ident(ident))
-         video_driver_get_hw_context()->debug_context = core;
 #endif
       ctx = video_context_driver_init_first(NULL, ident, api,
             api == GFX_CTX_VULKAN_API ? 1 : (core ? 3 : 0),
@@ -8455,6 +8604,7 @@ int main(int argc, char **argv)
    if (     (argc == 3 || argc == 4)
          && strcmp(argv[1], "--native-windows") == 0)
    {
+      void *wm_dpy;
       rtime_init();
       retroarch_config_init();
       retroarch_ctl(RARCH_CTL_STATE_FREE, NULL);
@@ -8462,9 +8612,10 @@ int main(int argc, char **argv)
       config_set_defaults(config_get_ptr());
       retro_main_log_file_init(NULL, false);
       verbosity_enable();
-      native_wait_wm();
+      wm_dpy = native_wait_wm();
       test_window_native_lifecycle(argv[2],
             argc == 3 || strcmp(argv[3], "gl") != 0);
+      native_wm_done(wm_dpy);
       if (failures)
          return 1;
       puts("PASS native window lifecycle");
@@ -8507,6 +8658,9 @@ int main(int argc, char **argv)
    test_window_shown_moved();
    test_window_shown_reinit();
    test_window_ui_targets();
+#ifdef HAVE_OVERLAY
+   test_window_overlay_desktop();
+#endif
    test_window_ui_wait_moved();
    test_window_turned();
    test_window_turned_touch();

@@ -142,6 +142,20 @@ writing the code:
   file, run `tools/ci_local.py which` on it and run the samples it
   lists.
 
+## File layout
+
+- Includes go at the top of a file, right after the initial copyright
+  text, before any code, definition or declaration. A conditional
+  include keeps its `#if` there too.
+- When merging files into one translation unit, move each merged
+  file's includes up into that top block and drop the duplicates.
+  Do not leave them in the middle of the file where the merged code
+  starts.
+- File-scope variables (static or global) and struct, union and enum
+  definitions come directly after the includes, before any function.
+  A merged translation unit gathers them there too, from every file
+  it joins.
+
 ## Comments
 
 Keep comments as short as possible.

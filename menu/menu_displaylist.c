@@ -2032,7 +2032,7 @@ static unsigned menu_displaylist_parse_core_option_dropdown_list(
    return count;
 }
 
-static unsigned menu_displaylist_parse_core_option_override_list(file_list_t *list,
+unsigned menu_displaylist_parse_core_option_override_list(file_list_t *list,
       bool show_core_options_flush)
 {
    unsigned count               = 0;
@@ -2687,7 +2687,7 @@ static size_t menu_displaylist_edid_cat(char *s, size_t _len, size_t len,
 
 /* System Information > Display Information > EDID: the block the
  * display server read off the display in use, decoded field by field
- * by the reader in gfx/modeline/modeline_edid.c, then the raw bytes. */
+ * by the reader in gfx/modeline/modeline.c, then the raw bytes. */
 static unsigned menu_displaylist_parse_display_edid(file_list_t *list)
 {
    unsigned count = 0;
@@ -9416,7 +9416,7 @@ static unsigned menu_displaylist_parse_settings_rows(
    return count;
 }
 
-#if defined(HAVE_VIDEO_WINDOWS) && !defined(ANDROID)
+#if defined(HAVE_VIDEO_WINDOWS) && !defined(VIDEO_WINDOWS_PLACED)
 /* Game Screen @screen's own window: fullscreen and size, and where it
  * goes once it has a size */
 static unsigned menu_displaylist_video_screen_window_rows(
@@ -13431,6 +13431,15 @@ unsigned menu_displaylist_build_list(
                   MENU_ENUM_LABEL_VIDEO_SCREEN_LAYOUT,
                   PARSE_ONLY_UINT, false) == 0)
             count++;
+         if (MENU_DISPLAYLIST_PARSE_SETTINGS_ENUM(list,
+                  MENU_ENUM_LABEL_VIDEO_SPLIT_SCREENS,
+                  PARSE_ONLY_UINT, false) == 0)
+            count++;
+         if (     settings->uints.video_split_screens
+               && MENU_DISPLAYLIST_PARSE_SETTINGS_ENUM(list,
+                  MENU_ENUM_LABEL_VIDEO_SPLIT_GAP,
+                  PARSE_ONLY_UINT, false) == 0)
+            count++;
 #ifdef HAVE_VIDEO_WINDOWS
          if (video_driver_test_all_flags(GFX_CTX_FLAGS_VIDEO_WINDOWS))
          {
@@ -13442,12 +13451,12 @@ unsigned menu_displaylist_build_list(
             {
                unsigned screens = menu_setting_video_screens();
                unsigned screen;
-#ifdef ANDROID
+#ifdef VIDEO_WINDOWS_PLACED
                menu_setting_video_screen_display_values();
 #endif
                for (screen = 0; screen < screens; screen++)
                {
-#ifdef ANDROID
+#ifdef VIDEO_WINDOWS_PLACED
                   if (MENU_DISPLAYLIST_PARSE_SETTINGS_ENUM(list,
                            (enum msg_hash_enums)
                            (MENU_ENUM_LABEL_VIDEO_SCREEN_DISPLAY + screen),
@@ -13475,8 +13484,8 @@ unsigned menu_displaylist_build_list(
                      count++;
 #endif
                }
-#ifdef ANDROID
-               /* Only Android places the menu and notifications */
+#ifdef VIDEO_WINDOWS_PLACED
+               /* Placement puts the menu and notifications on a display */
                if (MENU_DISPLAYLIST_PARSE_SETTINGS_ENUM(list,
                         MENU_ENUM_LABEL_VIDEO_MENU_FOLLOWS,
                         PARSE_ONLY_UINT, false) == 0)
@@ -13987,6 +13996,7 @@ unsigned menu_displaylist_build_list(
                {MENU_ENUM_LABEL_OVERLAY_PRESET,                            PARSE_ONLY_PATH,  false },
                {MENU_ENUM_LABEL_OVERLAY_OPACITY,                           PARSE_ONLY_FLOAT, false },
                {MENU_ENUM_LABEL_INPUT_OVERLAY_BEHIND_MENU,                 PARSE_ONLY_BOOL,  false },
+               {MENU_ENUM_LABEL_INPUT_OVERLAY_TOUCH_SCREEN,                PARSE_ONLY_BOOL,  false },
                {MENU_ENUM_LABEL_INPUT_OVERLAY_HIDE_IN_MENU,                PARSE_ONLY_BOOL,  false },
                {MENU_ENUM_LABEL_INPUT_OVERLAY_HIDE_WHEN_GAMEPAD_CONNECTED, PARSE_ONLY_BOOL,  false },
                {MENU_ENUM_LABEL_INPUT_OVERLAY_SHOW_INPUTS,                 PARSE_ONLY_UINT,  false },
@@ -14038,6 +14048,10 @@ unsigned menu_displaylist_build_list(
                   case MENU_ENUM_LABEL_INPUT_OVERLAY_SHOW_INPUTS_PORT:
                      build_list[i].checked = input_overlay_enable &&
                          (input_overlay_show_inputs == OVERLAY_SHOW_INPUT_PHYSICAL);
+                     break;
+                  case MENU_ENUM_LABEL_INPUT_OVERLAY_TOUCH_SCREEN:
+                     build_list[i].checked = input_overlay_enable
+                        && video_driver_overlay_has_touch_screen();
                      break;
                   case MENU_ENUM_LABEL_OVERLAY_SCALE_LANDSCAPE:
                   case MENU_ENUM_LABEL_OVERLAY_ASPECT_ADJUST_LANDSCAPE:
@@ -19282,8 +19296,10 @@ static bool menu_displaylist_ctl_internal(
                      count++;
 #endif
 
-#if defined(HAVE_LIBNX) && !defined(__SWITCH2__)
-               if (MENU_DISPLAYLIST_PARSE_SETTINGS_ENUM(
+#if defined(HAVE_LIBNX)
+               /* Switch 2 leaves the rates at 0 when clkrst cannot list them */
+               if (SWITCH_CPU_SPEEDS_VALUES[SWITCH_DEFAULT_CPU_PROFILE]
+                     && MENU_DISPLAYLIST_PARSE_SETTINGS_ENUM(
                      info->list,
                      MENU_ENUM_LABEL_SWITCH_CPU_PROFILE,
                      PARSE_ACTION, false) == 0)
@@ -19381,7 +19397,7 @@ static bool menu_displaylist_ctl_internal(
             info->flags      |=  MD_FLAG_NEED_ENTRIES_REFRESH;
             break;
          case DISPLAYLIST_VIDEO_SCREEN_SETTINGS_LIST:
-#if defined(HAVE_VIDEO_WINDOWS) && !defined(ANDROID)
+#if defined(HAVE_VIDEO_WINDOWS) && !defined(VIDEO_WINDOWS_PLACED)
             {
                unsigned screen = menu_setting_video_screen_page(info->path);
                menu_entries_clear(info->list);

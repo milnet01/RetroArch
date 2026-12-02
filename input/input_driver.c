@@ -57,7 +57,6 @@
 #endif
 #include "../gfx/gfx_instrument.h"
 #include "../gfx/gfx_surface.h"
-#include "../gfx/gfx_surface_player.h"
 #ifdef HAVE_RPNG
 #include <formats/rpng.h>
 #endif
@@ -2286,7 +2285,7 @@ INPUT_NOINLINE static void input_combos_frame(
    }
 }
 
-#if defined(HAVE_VIDEO_WINDOWS) && defined(HAVE_MENU) && !defined(ANDROID)
+#if defined(HAVE_VIDEO_WINDOWS) && defined(HAVE_MENU) && !defined(VIDEO_WINDOWS_PLACED)
 static int input_pointer_menu_window(void)
 {
    if (!(menu_state_get_ptr()->flags & MENU_ST_FLAG_ALIVE))
@@ -4592,6 +4591,11 @@ static bool input_state_pointer_second(input_driver_state_t *input_st,
    int16_t second;
 
    if (!input_driver_has_device_state())
+      return false;
+   /* The overlay on the second display holds its touches as it holds
+    * the main window's */
+   if (     (input_st->flags & INP_FLAG_BLOCK_POINTER_INPUT)
+         && video_driver_overlay_on_touch_screen())
       return false;
    second = input_driver_device_state(port, RARCH_DEVICE_POINTER_SECOND,
          0, RETRO_DEVICE_ID_POINTER_COUNT);
@@ -7608,9 +7612,12 @@ INPUT_NOINLINE static void input_poll_overlay(
    {
       rarch_joypad_info_t joypad_info;
       /* Views draw a non-fullscreen overlay over the whole window, and
-       * the pointer device reports packed-frame coordinates. */
+       * the pointer device reports packed-frame coordinates; a driver's
+       * own touch screen has the overlay across all of it. */
       unsigned device                 =
-            ((ol->active->flags & OVERLAY_FULL_SCREEN) || views)
+            (     (ol->active->flags & OVERLAY_FULL_SCREEN)
+               || views
+               || video_driver_overlay_on_touch_screen())
          ? RARCH_DEVICE_POINTER_SCREEN
          : RETRO_DEVICE_POINTER;
       const input_device_driver_t
@@ -18196,6 +18203,17 @@ bool input_driver_overlay_active_page(void)
 {
    const input_overlay_t *ol = input_driver_st.overlay_ptr;
    return ol && (ol->flags & INPUT_OVERLAY_ALIVE) && ol->active;
+}
+
+bool input_driver_overlay_shown(void)
+{
+   const input_overlay_t *ol = input_driver_st.overlay_ptr;
+   return     ol
+           && (ol->flags & (INPUT_OVERLAY_ALIVE | INPUT_OVERLAY_ENABLE))
+              == (INPUT_OVERLAY_ALIVE | INPUT_OVERLAY_ENABLE)
+           && !(ol->flags & (INPUT_OVERLAY_STYLUS_HIDDEN
+                 | INPUT_OVERLAY_GAMEPAD_HIDDEN))
+           && ol->active;
 }
 
 /* An overlay is up whose page takes input. */

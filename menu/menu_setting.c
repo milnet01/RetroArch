@@ -2689,7 +2689,7 @@ static rarch_setting_t setting_int_setting(const char* name,
    return result;
 }
 
-#if defined(HAVE_NETWORKING) || (defined(HAVE_VIDEO_WINDOWS) && !defined(ANDROID))
+#if defined(HAVE_NETWORKING) || (defined(HAVE_VIDEO_WINDOWS) && !defined(VIDEO_WINDOWS_PLACED))
 static void config_bool_alt(
       rarch_setting_t **list,
       rarch_setting_info_t *list_info,
@@ -2790,7 +2790,7 @@ static void config_int(
    MENU_SETTINGS_LIST_CURRENT_ADD_ENUM_VALUE_IDX(list, list_info, SHORT_enum_idx);
 }
 
-#if defined(HAVE_VIDEO_WINDOWS) && !defined(ANDROID)
+#if defined(HAVE_VIDEO_WINDOWS) && !defined(VIDEO_WINDOWS_PLACED)
 static void config_int_alt(
       rarch_setting_t **list,
       rarch_setting_info_t *list_info,
@@ -3924,6 +3924,28 @@ static size_t setting_get_string_representation_video_stereo_mode(
    return 0;
 }
 
+static size_t setting_get_string_representation_video_split_screens(
+      rarch_setting_t *setting, char *s, size_t len)
+{
+   if (setting)
+   {
+      switch (*setting->value.target.unsigned_integer)
+      {
+         case VIDEO_SPLIT_SCREENS_OFF:
+            return strlcpy(s, msg_hash_to_str(
+                     MENU_ENUM_LABEL_VALUE_OFF), len);
+         case VIDEO_SPLIT_SCREENS_STACKED:
+            return strlcpy(s, msg_hash_to_str(
+                     MENU_ENUM_LABEL_VALUE_VIDEO_SPLIT_SCREENS_STACKED), len);
+         case VIDEO_SPLIT_SCREENS_SIDE_BY_SIDE:
+            return strlcpy(s, msg_hash_to_str(
+                     MENU_ENUM_LABEL_VALUE_VIDEO_SPLIT_SCREENS_SIDE_BY_SIDE),
+                  len);
+      }
+   }
+   return 0;
+}
+
 static size_t setting_get_string_representation_video_screen_layout(
       rarch_setting_t *setting, char *s, size_t len)
 {
@@ -3937,6 +3959,9 @@ static size_t setting_get_string_representation_video_screen_layout(
          case VIDEO_SCREEN_LAYOUT_HORIZONTAL:
             return strlcpy(s, msg_hash_to_str(
                      MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_LAYOUT_HORIZONTAL), len);
+         case VIDEO_SCREEN_LAYOUT_AUTO:
+            return strlcpy(s, msg_hash_to_str(
+                     MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_LAYOUT_AUTO), len);
       }
    }
    return 0;
@@ -4049,26 +4074,28 @@ static size_t setting_get_string_representation_video_blank_unused_screens(
 #endif
 
 /* The display rows' values: "" for Auto, "|main" on the desktop,
- * "|key" a display, then "|off"; the menu's row has no Main Window
- * or Off */
+ * "|key" a display, then "|both" and "|off"; the menu's row has no Main
+ * Window, Both or Off */
 static char setting_video_screen_display_list[
       VIDEO_WINDOW_DISPLAYS_MAX * VIDEO_WINDOW_DISPLAY_NAME_SIZE
       + sizeof("|" VIDEO_WINDOW_DISPLAY_MAIN)
+      + sizeof("|" VIDEO_WINDOW_DISPLAY_BOTH)
       + sizeof("|" VIDEO_WINDOW_DISPLAY_OFF)];
 static char setting_video_menu_display_list[
       VIDEO_WINDOW_DISPLAYS_MAX * VIDEO_WINDOW_DISPLAY_NAME_SIZE + 1];
 /* The rows' copy of the published list, about 1 KiB, kept off the
  * stack; app thread */
-/* A key the values can hold: named, no '|' in it, and not Off's or
- * Main Window's */
+/* A key the values can hold: named, no '|' in it, and not Off's, Main
+ * Window's or Both's */
 static bool setting_video_screen_display_offered(const char *key)
 {
    return key[0] && !strchr(key, '|')
       && !string_is_equal(key, VIDEO_WINDOW_DISPLAY_OFF)
-      && !string_is_equal(key, VIDEO_WINDOW_DISPLAY_MAIN);
+      && !string_is_equal(key, VIDEO_WINDOW_DISPLAY_MAIN)
+      && !string_is_equal(key, VIDEO_WINDOW_DISPLAY_BOTH);
 }
 
-#ifndef ANDROID
+#ifndef VIDEO_WINDOWS_PLACED
 bool menu_setting_video_screen_window_own(unsigned screen)
 {
    unsigned count;
@@ -4182,7 +4209,7 @@ void menu_setting_video_screen_display_values(void)
          len > keys ? setting_video_screen_display_list + keys : "|",
          sizeof(setting_video_menu_display_list));
    strlcpy(setting_video_screen_display_list + len,
-         "|" VIDEO_WINDOW_DISPLAY_OFF,
+         "|" VIDEO_WINDOW_DISPLAY_BOTH "|" VIDEO_WINDOW_DISPLAY_OFF,
          sizeof(setting_video_screen_display_list) - len);
 }
 
@@ -4205,6 +4232,9 @@ static size_t setting_get_string_representation_video_screen_display(
    if (string_is_equal(value, VIDEO_WINDOW_DISPLAY_MAIN))
       return strlcpy(s, msg_hash_to_str(
                MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_MAIN), len);
+   if (string_is_equal(value, VIDEO_WINDOW_DISPLAY_BOTH))
+      return strlcpy(s, msg_hash_to_str(
+               MENU_ENUM_LABEL_VALUE_VIDEO_WINDOW_BOTH), len);
    if (!value[0])
       return strlcpy(s, msg_hash_to_str(MENU_ENUM_LABEL_VALUE_AUTO), len);
    _len = snprintf(s, len, msg_hash_to_str(
@@ -4233,8 +4263,9 @@ static size_t setting_get_string_representation_video_screen_display(
 }
 
 /* Left and right go through Auto, Main Window on a screen's row on the
- * desktop, the displays listed and, on a screen's row, Off; one no
- * longer listed goes to Auto on the right and the last on the left */
+ * desktop, the displays listed and, on a screen's row, Both and Off;
+ * one no longer listed goes to Auto on the right and the last on the
+ * left */
 static int setting_video_screen_display_step(rarch_setting_t *setting,
       bool right)
 {
@@ -4251,7 +4282,7 @@ static int setting_video_screen_display_step(rarch_setting_t *setting,
    off   = setting->enum_idx != MENU_ENUM_LABEL_VIDEO_MENU_DISPLAY;
    displays = video_driver_borrow_window_displays(&count);
    m        = (off && video_windows_offer_main(displays, count)) ? 1 : 0;
-   pos   = value[0] ? VIDEO_WINDOW_DISPLAYS_MAX + 3 : 0;
+   pos   = value[0] ? VIDEO_WINDOW_DISPLAYS_MAX + 4 : 0;
    for (i = 0; i < count; i++)
    {
       video_windows_display_key(displays, i, key, sizeof(key));
@@ -4261,9 +4292,11 @@ static int setting_video_screen_display_step(rarch_setting_t *setting,
          pos = n + 1 + m;
       listed[n++] = i;
    }
-   last = off ? n + m + 1 : n;
+   last = off ? n + m + 2 : n;
    if (m && string_is_equal(value, VIDEO_WINDOW_DISPLAY_MAIN))
       pos = 1;
+   if (off && string_is_equal(value, VIDEO_WINDOW_DISPLAY_BOTH))
+      pos = last - 1;
    if (off && string_is_equal(value, VIDEO_WINDOW_DISPLAY_OFF))
       pos = last;
    if (pos > last)
@@ -4274,13 +4307,15 @@ static int setting_video_screen_display_step(rarch_setting_t *setting,
       value[0] = '\0';
    else if (pos <= m)
       strlcpy(value, VIDEO_WINDOW_DISPLAY_MAIN, setting->size);
+   else if (pos == n + m + 1)
+      strlcpy(value, VIDEO_WINDOW_DISPLAY_BOTH, setting->size);
    else if (pos > n + m)
       strlcpy(value, VIDEO_WINDOW_DISPLAY_OFF, setting->size);
    else
       video_windows_display_key(displays, listed[pos - 1 - m], value,
             setting->size);
    config_get_ptr()->flags |= SETTINGS_FLG_MODIFIED;
-#ifndef ANDROID
+#ifndef VIDEO_WINDOWS_PLACED
    /* A screen's window rows follow its choice */
    menu_state_get_ptr()->flags |= MENU_ST_FLAG_PREVENT_POPULATE
                                |  MENU_ST_FLAG_ENTRIES_NEED_REFRESH;
@@ -4315,7 +4350,7 @@ static int setting_string_action_start_video_screen_display(
    if (!setting)
       return -1;
    setting->value.target.string[0] = '\0';
-#ifndef ANDROID
+#ifndef VIDEO_WINDOWS_PLACED
    /* A screen's window rows follow its choice */
    menu_state_get_ptr()->flags |= MENU_ST_FLAG_PREVENT_POPULATE
                                |  MENU_ST_FLAG_ENTRIES_NEED_REFRESH;
@@ -4323,7 +4358,7 @@ static int setting_string_action_start_video_screen_display(
    return 0;
 }
 
-#ifndef ANDROID
+#ifndef VIDEO_WINDOWS_PLACED
 /* The window rows step these; the settings keep both axes in a word.
  * Read again on each use: a moved window changes only the settings. */
 static int setting_video_screen_window_xy[RETRO_VIDEO_VIEWS_MAX][2];
@@ -9917,7 +9952,7 @@ int menu_action_handle_setting(rarch_setting_t *setting,
    if (!setting)
       return -1;
 
-#if defined(HAVE_VIDEO_WINDOWS) && !defined(ANDROID)
+#if defined(HAVE_VIDEO_WINDOWS) && !defined(VIDEO_WINDOWS_PLACED)
    if (setting->actions->read == setting_video_screen_window_read)
       setting_video_screen_window_read(setting);
 #endif
@@ -17294,7 +17329,7 @@ static void setting_append_list_video_screen_windows(
       MENU_SETTINGS_LIST_CURRENT_ADD_ENUM_IDX_PTR(list, list_info,
             (enum msg_hash_enums)(MENU_ENUM_LABEL_VIDEO_SCREEN_DISPLAY + screen));
 
-#ifndef ANDROID
+#ifndef VIDEO_WINDOWS_PLACED
       snprintf(name, sizeof(name),
             MENU_ENUM_LABEL_VIDEO_SCREEN_SETTINGS_STR, screen + 1);
       snprintf(label, sizeof(label), msg_hash_to_str(

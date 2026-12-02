@@ -2751,19 +2751,9 @@ static int generic_action_ok(const char *path,
          break;
       case ACTION_OK_LOAD_OVERRIDE_FILE:
 #ifdef HAVE_CONFIGFILE
-         {
-            uint8_t before[MAX_USERS];
-            input_config_plays_as_players(before);
-            flush_char = msg_hash_to_str(flush_id);
-            config_unload_override();
-
-            if (!config_load_override_file(action_path))
-            {
-               input_autoconfigure_plays_as_reread(before);
-               return -1;
-            }
-            input_autoconfigure_plays_as_reread(before);
-         }
+         flush_char = msg_hash_to_str(flush_id);
+         if (!menu_override_file_load(action_path))
+            return -1;
 #endif
          break;
       case ACTION_OK_LOAD_CHEAT_FILE:
@@ -3916,40 +3906,24 @@ static void menu_input_st_string_cb_save_preset(void *userdata,
    if (str && *str)
    {
       rarch_setting_t *setting     = NULL;
-      bool                 ret     = false;
       const char *label            = input_driver_text_entry_label();
-      settings_t *settings         = config_get_ptr();
-      const char *dir_video_shader = settings->paths.directory_video_shader;
-      const char *dir_menu_config  = settings->paths.directory_menu_config;
 
       if (label && *label)
          setting = menu_setting_find(label);
 
-      if (setting)
-      {
-         if (setting->value.target.string)
-            strlcpy(setting->value.target.string, str, setting->size);
-         if (setting->actions->change)
-            setting->actions->change(setting);
-         menu_setting_generic(setting, 0, false);
-      }
-      else if (label && *label)
-         ret = menu_shader_manager_save_preset(
-               menu_shader_get(),
-               str,
-               dir_video_shader,
-               dir_menu_config,
-               true);
-
-      if (ret)
-      {
-         const char *_msg = msg_hash_to_str(MSG_SHADER_PRESET_SAVED_SUCCESSFULLY);
-         runloop_msg_queue_push(_msg, strlen(_msg), 1, 100, true, NULL,
-               MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_SUCCESS);
-      }
+      if (label && *label && !setting)
+         menu_shader_preset_save_as(str);
       else
       {
          const char *_msg = msg_hash_to_str(MSG_ERROR_SAVING_SHADER_PRESET);
+         if (setting)
+         {
+            if (setting->value.target.string)
+               strlcpy(setting->value.target.string, str, setting->size);
+            if (setting->actions->change)
+               setting->actions->change(setting);
+            menu_setting_generic(setting, 0, false);
+         }
          runloop_msg_queue_push(_msg, strlen(_msg), 1, 100, true, NULL,
                MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_ERROR);
       }
@@ -4631,6 +4605,72 @@ DEFAULT_ACTION_DIALOG_START(action_ok_save_as_config,
    (unsigned)idx,
    menu_input_st_string_cb_config_file_save_as)
 
+static void menu_override_file_report(int ret)
+{
+   const char *msg_str;
+   enum message_queue_category msg_cat;
+   switch (ret)
+   {
+      case 1:
+         msg_str = msg_hash_to_str(MSG_OVERRIDES_SAVED_SUCCESSFULLY);
+         msg_cat = MESSAGE_QUEUE_CATEGORY_SUCCESS;
+         break;
+      case -1:
+         msg_str = msg_hash_to_str(MSG_OVERRIDES_NOT_SAVED);
+         msg_cat = MESSAGE_QUEUE_CATEGORY_WARNING;
+         break;
+      default:
+         msg_str = msg_hash_to_str(MSG_OVERRIDES_ERROR_SAVING);
+         msg_cat = MESSAGE_QUEUE_CATEGORY_ERROR;
+         break;
+   }
+   runloop_msg_queue_push(msg_str, strlen(msg_str), 1, 100, true, NULL,
+         MESSAGE_QUEUE_ICON_DEFAULT, msg_cat);
+}
+
+int menu_override_file_save_as(const char *name)
+{
+   int ret = 0;
+#ifdef HAVE_CONFIGFILE
+   ret = config_save_overrides(OVERRIDE_AS,
+         &runloop_state_get_ptr()->system, false, name);
+   menu_override_file_report(ret);
+#endif
+   return ret;
+}
+
+bool menu_override_file_load(const char *path)
+{
+   bool ret = false;
+#ifdef HAVE_CONFIGFILE
+   uint8_t before[MAX_USERS];
+   input_config_plays_as_players(before);
+   config_unload_override();
+   ret = config_load_override_file(path);
+   input_autoconfigure_plays_as_reread(before);
+#endif
+   return ret;
+}
+
+bool menu_shader_preset_save_as(const char *name)
+{
+   bool ret                     = false;
+#if defined(HAVE_CG) || defined(HAVE_GLSL) || defined(HAVE_SLANG) || defined(HAVE_HLSL)
+   settings_t *settings         = config_get_ptr();
+   const char *_msg;
+
+   ret  = menu_shader_manager_save_preset(menu_shader_get(), name,
+         settings->paths.directory_video_shader,
+         settings->paths.directory_menu_config, true);
+   _msg = msg_hash_to_str(ret ? MSG_SHADER_PRESET_SAVED_SUCCESSFULLY
+         : MSG_ERROR_SAVING_SHADER_PRESET);
+   runloop_msg_queue_push(_msg, strlen(_msg), 1, 100, true, NULL,
+         MESSAGE_QUEUE_ICON_DEFAULT, ret ? MESSAGE_QUEUE_CATEGORY_SUCCESS
+         : MESSAGE_QUEUE_CATEGORY_ERROR);
+#endif
+   return ret;
+}
+
 static void menu_input_st_string_cb_override_file_save_as(
       void *userdata, const char *str)
 {
@@ -4639,44 +4679,22 @@ static void menu_input_st_string_cb_override_file_save_as(
    {
       rarch_setting_t *setting        = NULL;
       const char *label               = input_driver_text_entry_label();
-      const char *msg_str             = NULL;
-      int8_t ret                      = 0;
-      enum message_queue_category msg_cat = MESSAGE_QUEUE_CATEGORY_INFO;
       if (label && *label)
          setting = menu_setting_find(label);
-      if (setting)
+      if (label && *label && !setting)
+         menu_override_file_save_as(str);
+      else
       {
-         if (setting->value.target.string)
-            strlcpy(setting->value.target.string, str, setting->size);
-         if (setting->actions->change)
-            setting->actions->change(setting);
-         menu_setting_generic(setting, 0, false);
+         if (setting)
+         {
+            if (setting->value.target.string)
+               strlcpy(setting->value.target.string, str, setting->size);
+            if (setting->actions->change)
+               setting->actions->change(setting);
+            menu_setting_generic(setting, 0, false);
+         }
+         menu_override_file_report(0);
       }
-      else if (label && *label)
-      {
-         runloop_state_t *runloop_st  = runloop_state_get_ptr();
-         ret = config_save_overrides(OVERRIDE_AS, &runloop_st->system, false, str);
-      }
-
-      switch (ret)
-      {
-         case 1:
-            msg_str = msg_hash_to_str(MSG_OVERRIDES_SAVED_SUCCESSFULLY);
-            msg_cat = MESSAGE_QUEUE_CATEGORY_SUCCESS;
-            break;
-         case -1:
-            msg_str = msg_hash_to_str(MSG_OVERRIDES_NOT_SAVED);
-            msg_cat = MESSAGE_QUEUE_CATEGORY_WARNING;
-            break;
-         default:
-         case 0:
-            msg_str = msg_hash_to_str(MSG_OVERRIDES_ERROR_SAVING);
-            msg_cat = MESSAGE_QUEUE_CATEGORY_ERROR;
-            break;
-      }
-
-      runloop_msg_queue_push(msg_str, strlen(msg_str), 1, 100, true, NULL,
-            MESSAGE_QUEUE_ICON_DEFAULT, msg_cat);
    }
 
    menu_input_dialog_end();
@@ -4885,6 +4903,9 @@ static int action_ok_set_switch_cpu_profile(const char *path,
 
    settings->uints.libnx_overclock = entry_idx;
 
+#ifdef __SWITCH2__
+   libnx_apply_overclock();
+#else
    if (hosversionBefore(8, 0, 0))
       pcvSetClockRate(PcvModule_CpuBus, (u32)profile_clock);
    else
@@ -4894,9 +4915,10 @@ static int action_ok_set_switch_cpu_profile(const char *path,
       clkrstSetClockRate(&session, profile_clock);
       clkrstCloseSession(&session);
    }
+#endif
    /* TODO/FIXME - localize */
-   _len  = strlcpy_lit(command, "Current clock set to", sizeof(command));
-   _len += snprintf(command + _len, sizeof(command) - _len, "%i", profile_clock);
+   _len  = strlcpy_lit(command, "Current clock set to ", sizeof(command));
+   _len += snprintf(command + _len, sizeof(command) - _len, "%u", profile_clock);
 
    runloop_msg_queue_push(command, _len, 1, 90, true, NULL,
          MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_INFO);
@@ -7629,7 +7651,7 @@ STATIC_DEFAULT_ACTION_OK_FUNC(action_ok_push_smb_client_settings_list, ACTION_OK
 STATIC_DEFAULT_ACTION_OK_FUNC(action_ok_push_nfs_client_settings_list, ACTION_OK_DL_NFS_CLIENT_SETTINGS_LIST)
 #endif
 STATIC_DEFAULT_ACTION_OK_FUNC(action_ok_push_user_binds_list, ACTION_OK_DL_USER_BINDS_LIST)
-#if defined(HAVE_VIDEO_WINDOWS) && !defined(ANDROID)
+#if defined(HAVE_VIDEO_WINDOWS) && !defined(VIDEO_WINDOWS_PLACED)
 STATIC_DEFAULT_ACTION_OK_FUNC(action_ok_push_video_screen_settings_list, ACTION_OK_DL_VIDEO_SCREEN_SETTINGS_LIST)
 #endif
 STATIC_DEFAULT_ACTION_OK_FUNC(action_ok_push_accounts_cheevos_list, ACTION_OK_DL_ACCOUNTS_CHEEVOS_LIST)
@@ -10315,7 +10337,7 @@ static int action_ok_smb_browse(const char *path,
 static int menu_cbs_init_bind_ok_compare_label(menu_file_list_cbs_t *cbs,
       const char *label)
 {
-#if defined(HAVE_VIDEO_WINDOWS) && !defined(ANDROID)
+#if defined(HAVE_VIDEO_WINDOWS) && !defined(VIDEO_WINDOWS_PLACED)
    if (     cbs->enum_idx >= MENU_ENUM_LABEL_VIDEO_SCREEN_SETTINGS
          && cbs->enum_idx <= MENU_ENUM_LABEL_VIDEO_SCREEN_SETTINGS_LAST)
    {

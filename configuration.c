@@ -2978,6 +2978,7 @@ static const struct config_bool_row config_bool_rows[] = {
 #ifdef HAVE_OVERLAY
    CFG_ROW(bools.input_osk_overlay_auto_scale, INPUT_OSK_OVERLAY_AUTO_SCALE, DEFAULT_INPUT_OVERLAY_AUTO_SCALE),
    CFG_ROW(bools.input_overlay_auto_rotate, INPUT_OVERLAY_AUTO_ROTATE, DEFAULT_OVERLAY_AUTO_ROTATE),
+   CFG_ROW(bools.input_overlay_touch_screen, INPUT_OVERLAY_TOUCH_SCREEN, DEFAULT_OVERLAY_TOUCH_SCREEN),
 #endif
    { 0 }
 };
@@ -7211,7 +7212,7 @@ CONFIG_NOINLINE static void config_load_video_windows(settings_t *settings, conf
             strlcpy(settings->arrays.video_screen_display[i],
                   VIDEO_WINDOW_DISPLAY_OFF,
                   sizeof(settings->arrays.video_screen_display[i]));
-#ifndef ANDROID
+#ifndef VIDEO_WINDOWS_PLACED
          /* Attached was the main window's */
          else if (i && old_mode == VIDEO_WINDOW_ATTACHED)
             strlcpy(settings->arrays.video_screen_display[i],
@@ -8236,10 +8237,7 @@ static bool config_load_file(const char *path, settings_t *settings)
 
 #ifdef HAVE_LIBNX
    /* Apply initial clocks */
-   {
-      extern void libnx_apply_overclock(void);
-      libnx_apply_overclock();
-   }
+   libnx_apply_overclock();
 #endif
 
 #ifdef HAVE_LAKKA_SWITCH

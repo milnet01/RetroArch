@@ -5296,6 +5296,13 @@ static void menutex_set_texture_frame(void *data, const void *frame,
    retro_atomic_fetch_add_int(&menutex_seen, 1);
 }
 
+/* The menu, as this lane runs it: it composes and publishes nothing.
+ * RGUI renders every frame here and publishes from render(), ahead of
+ * the frame, so its texture would be the newest when the worker draws
+ * and the lane's pushes would never reach the driver. */
+static menu_ctx_driver_t        menutex_menu;
+static const menu_ctx_driver_t *menutex_menu_inner;
+
 static void menutex_get_poke(void *data, const video_poke_interface_t **iface)
 {
    menutex_inner->poke_interface(data, &menutex_inner_poke);
@@ -5311,6 +5318,23 @@ static void lane_menu_texture(void)
    thread_video_t *thr;
    static uint16_t buf[MENUTEX_W * MENUTEX_H];
    unsigned gen, i, not_drained = 0;
+   struct menu_state *menu_st     = menu_state_get_ptr();
+
+   /* Swapped only while no video thread exists, as the past-top lane
+    * does: the thread's creation and join order it against the frames
+    * that read it. */
+   set_threaded_via_setting(false);
+   menutex_menu_inner      = menu_st->driver_ctx;
+   if (menutex_menu_inner)
+   {
+      menutex_menu             = *menutex_menu_inner;
+      menutex_menu.render      = NULL;
+      menutex_menu.set_texture = NULL;
+      menu_st->driver_ctx      = &menutex_menu;
+      /* The runloop renders through the handle's own copy */
+      if (menu_st->driver_data)
+         menu_st->driver_data->driver_ctx = &menutex_menu;
+   }
 
    set_threaded_via_setting(true);
    run_frames(3);
@@ -5473,6 +5497,14 @@ static void lane_menu_texture(void)
    set_driver(thr, menutex_inner);
    set_poke(thr, menutex_inner_poke);
    set_threaded_via_setting(false);
+   if (menutex_menu_inner)
+   {
+      CHECK(menu_st->driver_ctx == &menutex_menu,
+            "menu texture lane: a reinit replaced the menu driver");
+      menu_st->driver_ctx = menutex_menu_inner;
+      if (menu_st->driver_data)
+         menu_st->driver_data->driver_ctx = menutex_menu_inner;
+   }
 
    CHECK(!video_thread_get_menu_framebuffer(
             VIDEO_SCALE_PACK(MENUTEX_W, MENUTEX_H), false, NULL),
@@ -8417,6 +8449,130 @@ static void lane_view_count_shrink(void)
    run_frames(2);
    if (failures == had)
       fprintf(stderr, "[pass] view count lane (a shrink waits for the frames queued before it)\n");
+}
+
+/* ------------------------------------------------------------------ */
+/* Lane: a frame's views are laid out again only when something       */
+/*   changed                                                          */
+/*   video_driver_frame() keeps the map's snapshot and the layout      */
+/*   from the last frame while the map, the frame's size and the      */
+/*   layout's settings stay the same, and does both again when any    */
+/*   of them changes. A sentinel left in the kept layout survives an  */
+/*   unchanged frame and is gone after each change.                   */
+/* ------------------------------------------------------------------ */
+
+static uint32_t vkept_flags(void *data)
+{
+   (void)data;
+   return 1u << GFX_CTX_FLAGS_VIDEO_VIEWS;
+}
+
+/* Two screens of w x 32 side by side in a frame of (2 * w) x 32. */
+static void vkept_map(unsigned w)
+{
+   struct retro_video_view v[2];
+   struct retro_video_views views;
+   memset(v, 0, sizeof(v));
+   v[0].width     = w;
+   v[0].height    = 32;
+   v[1]           = v[0];
+   v[1].x         = w;
+   v[1].screen    = 1;
+   memset(&views, 0, sizeof(views));
+   views.views     = v;
+   views.num_views = 2;
+   video_driver_set_views(&views);
+}
+
+#define VKEPT_SENTINEL 0x5a5a5a5au
+
+/* One frame of (2 * w) x 32; whether the kept layout was laid out
+ * again (the sentinel is gone), and it has the map's two screens. */
+static bool vkept_frame(const char *what, uint32_t *pixels, unsigned w)
+{
+   video_driver_state_t *video_st = video_state_get_ptr();
+   bool again;
+   video_st->views_layout.areas[1].dims = VKEPT_SENTINEL;
+   video_driver_frame(pixels, 2 * w, 32, 2 * w * sizeof(uint32_t));
+   again = video_st->views_layout.areas[1].dims != VKEPT_SENTINEL;
+   CHECK(video_st->views_presented && video_st->views_layout.num_placements == 2,
+         "views kept lane, %s: %u placements, presented %d", what,
+         video_st->views_layout.num_placements,
+         (int)video_st->views_presented);
+   return again;
+}
+
+static void lane_views_layout_kept(void)
+{
+   static uint32_t pixels[128 * 32];
+   settings_t *settings           = config_get_ptr();
+   video_driver_state_t *video_st = video_state_get_ptr();
+   uint32_t (*get_flags)(void*)   = video_st->current_video_context.get_flags;
+   unsigned layout                = settings->uints.video_screen_layout;
+   unsigned out_dims              = video_driver_get_output_dims();
+   unsigned gen;
+   uint32_t row0, row1;
+   unsigned had = failures;
+
+   set_threaded_via_setting(false);
+   if (!menu_is_up())
+      command_event(CMD_EVENT_MENU_TOGGLE, NULL);
+   run_frames(2);
+   memset(pixels, 0, sizeof(pixels));
+   video_driver_set_output_dims(VIDEO_SCALE_PACK(640, 480));
+   video_st->current_video_context.get_flags = vkept_flags;
+   settings->uints.video_screen_layout       = VIDEO_SCREEN_LAYOUT_VERTICAL;
+
+   vkept_map(32);
+   CHECK(vkept_frame("first", pixels, 32),
+         "views kept lane: the first frame kept a stale layout");
+   gen  = video_st->views_core_gen;
+   row0 = video_st->views_layout.placements[1].dst.pos;
+   CHECK(!vkept_frame("unchanged", pixels, 32),
+         "views kept lane: an unchanged frame was laid out again");
+   CHECK(video_st->views_core_gen == gen,
+         "views kept lane: an unchanged frame snapshotted the map again");
+   vkept_map(32);
+   CHECK(!vkept_frame("map sent again", pixels, 32),
+         "views kept lane: the same map sent again was laid out again");
+
+   /* A layout setting */
+   settings->uints.video_screen_layout = VIDEO_SCREEN_LAYOUT_HORIZONTAL;
+   CHECK(vkept_frame("layout setting", pixels, 32),
+         "views kept lane: Screen Layout's change kept the old layout");
+   row1 = video_st->views_layout.placements[1].dst.pos;
+   CHECK(row1 != row0,
+         "views kept lane: Horizontal placed screen 1 where Vertical did");
+   CHECK(video_st->views_core_gen == gen,
+         "views kept lane: a setting snapshotted the map again");
+
+   /* A new map */
+   vkept_map(16);
+   CHECK(vkept_frame("new map", pixels, 16),
+         "views kept lane: a new map kept the old layout");
+   CHECK(video_st->views_core_gen != gen,
+         "views kept lane: a new map was not snapshotted");
+   gen = video_st->views_core_gen;
+
+   /* A new frame size the map still fits */
+   video_driver_frame(pixels, 64, 32, 64 * sizeof(uint32_t));
+   CHECK(video_st->views_core_gen != gen
+         && video_st->views_frame_dims == VIDEO_SCALE_PACK(64, 32),
+         "views kept lane: a new frame size was not snapshotted");
+
+   /* A new window size */
+   video_driver_set_output_dims(VIDEO_SCALE_PACK(320, 480));
+   CHECK(vkept_frame("window size", pixels, 32),
+         "views kept lane: a new window size kept the old layout");
+
+   settings->uints.video_screen_layout       = layout;
+   video_st->current_video_context.get_flags = get_flags;
+   video_driver_set_output_dims(out_dims);
+   vkept_map(0);
+   video_driver_clear_views();
+   run_frames(2);
+   if (failures == had)
+      fprintf(stderr, "[pass] views kept lane (a frame lays its views out again only on a change)\n");
 }
 
 /* ------------------------------------------------------------------ */
@@ -15685,6 +15841,7 @@ int main(int argc, char *argv[])
       lane_pacing_clock();
 #endif
       lane_view_count_shrink();
+      lane_views_layout_kept();
       lane_movie_ring();
       lane_suppress_screensaver();
       lane_window_answers();

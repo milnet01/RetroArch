@@ -122,6 +122,9 @@ CASES = [
     ('ds-horizontal', 'ds',
      {'video_stereo_mode': '0', 'video_screen_layout': '1'},
      [(400, 480, GREEN), (1200, 480, YELLOW), (400, 100, BLACK)]),
+    ('ds-auto', 'ds',
+     {'video_stereo_mode': '0', 'video_screen_layout': '2'},
+     [(400, 480, GREEN), (1200, 480, YELLOW), (400, 100, BLACK)]),
     ('vb-sbs-full', 'vb', {'video_stereo_mode': '2'},
      [(400, 480, RED), (1200, 480, BLUE)]),
     # A custom viewport larger than the window is cropped, not squeezed:
@@ -1389,7 +1392,9 @@ def move_pointer(d, n, point):
     with open(tmp, 'w') as f:
         f.write('%d %d %d\n' % ((n,) + tuple(point)))
     os.replace(tmp, os.path.join(d, 'pointer.at'))
-    deadline = time.time() + 5
+    # The helper polls every 20 ms, but a loaded runner can keep it off
+    # the CPU for seconds
+    deadline = time.time() + 30
     while time.time() < deadline:
         try:
             with open(os.path.join(d, 'pointer.done')) as f:
@@ -2134,7 +2139,10 @@ def pointer_helper(d):
         print('[e2e] refusing %s: not this gamescope\'s X server.'
               % os.environ['DISPLAY'], flush=True)
         return 99
-    done, deadline = None, time.time() + 120
+    # The first point comes once RetroArch is up and its menu open, which
+    # a loaded runner can take minutes over; the runner's pointer.quit
+    # ends the helper in any case
+    done, deadline = None, time.time() + 600
     at, off, wiggle = None, 0, 0.0
     while (time.time() < deadline
            and not os.path.exists(os.path.join(d, 'pointer.quit'))):

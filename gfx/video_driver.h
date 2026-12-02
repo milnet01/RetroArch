@@ -2079,6 +2079,8 @@ typedef struct
     * copy. Written on the main thread at overlay load, read on
     * whichever thread scales the viewport. */
    retro_atomic_int_t overlay_vp_seq;
+   /* video_driver_set_overlay_on_touch_screen()'s, for the input driver */
+   retro_atomic_int_t overlay_touch_screen;
 
    retro_atomic_int_t overlay_vp_bits[4];
 #endif
@@ -2242,14 +2244,41 @@ typedef struct
     * video_driver_frame() writes them on the main thread; the video
     * thread's redraw of the cached frame only reads them. */
    video_views_map_t views;
+   /* Split Frame Into Screens' map for a core without one, from its
+    * last frame */
+   video_views_map_t views_split;
    video_views_map_t views_core;
    video_views_map_t views_frame;
    video_views_layout_t views_layout;
+   /* What views_layout was laid out from, main thread: the parameters
+    * (map pointing at views_core, custom_vp at views_layout_custom) and
+    * views_core's generation */
+   video_views_layout_params_t views_layout_key;
+   video_views_rect_t views_layout_custom;
+   /* What the map in use (views or views_split) last snapshotted from */
+   const video_views_map_t *views_snap_map;
+   float views_split_aspect;
    unsigned views_frame_dims;
+   /* Bumped whenever views or views_split changes, and views_core_gen
+    * whenever views_core does; main thread */
+   unsigned views_gen;
+   unsigned views_core_gen;
+   unsigned views_layout_gen;
+   unsigned views_snap_gen;
+   unsigned views_snap_core;
+   unsigned views_snap_dims;
+   unsigned views_split_mode;
+   unsigned views_split_gap;
+   unsigned views_split_core;
    /* The view count the driver instance was last told. */
    unsigned views_driver_count;
    /* The status video_driver_views_status_changed() last saw. */
    unsigned views_status_seen;
+   /* The keys above hold: the snapshot's, the split's, the layout's */
+   bool views_snap_valid;
+   bool views_snap_ok;
+   bool views_split_valid;
+   bool views_layout_valid;
    bool views_presented;
    /* The driver drew frames with the map whole
     * (GFX_CTX_FLAGS_VIDEO_VIEWS_FALLBACK), so touch, overlays and the
@@ -2306,7 +2335,8 @@ typedef struct
    /* When a UI layer's window was first wanted and had not shown; 0
     * for none */
    retro_time_t windows_ui_asked;
-   /* The Presentation's display windows_ui_asked counts for */
+   /* The Presentation's display windows_ui_asked counts for, or a
+    * desktop screen window's (VIDEO_WINDOWS_UI_WINDOW_KEY()) */
    unsigned windows_ui_display;
    /* The last video_driver_window_generation(); never reset, so a
     * replacement window never reuses one. */
@@ -2609,7 +2639,18 @@ void video_driver_show_mouse(bool state);
 #ifdef HAVE_OVERLAY
 bool video_driver_get_overlay_interface(
       const video_overlay_interface_t **iface, void **iface_data);
+/* Whether placement can put the overlay on a built-in touch panel
+ * (VIDEO_WINDOW_UI_OVERLAY): the windows driver is up on a platform
+ * that places (VIDEO_WINDOWS_PLACED). */
+bool video_driver_overlay_has_touch_screen(void);
 #endif
+/* The overlay is drawn across a touch panel this frame, or no longer
+ * is: said by placement for a screen window's UI layer
+ * (VIDEO_WINDOW_UI_OVERLAY). */
+void video_driver_set_overlay_on_touch_screen(bool on);
+/* Whether the overlay is on the driver's own touch screen, that
+ * screen's touches being the overlay's. False without an overlay. */
+bool video_driver_overlay_on_touch_screen(void);
 
 void *video_driver_get_ptr(void);
 
@@ -2738,11 +2779,11 @@ const video_views_layout_t *video_driver_get_views_layout(void);
 void video_driver_views_layout_flat(const video_views_map_t *map,
       unsigned dims, bool window, video_views_layout_t *out);
 #ifdef _3DS
-/* A bottom screen touch, -0x7fff to 0x7fff across it, to the core's
- * pointer in its packed frame, while it shows the core's screens;
- * -0x8000 off them. False, with @res_x and @res_y as they were, when it
- * shows none. */
-bool ctr_views_touch(int16_t x, int16_t y, int16_t *res_x, int16_t *res_y);
+/* A bottom screen touch at pixel @x, @y to the core's pointer in its
+ * packed frame, while placement shows screens there (window 1's
+ * published layout); -0x8000 off them. False, with @res_x and @res_y as
+ * they were, when it shows none. */
+bool ctr_views_touch(int x, int y, int16_t *res_x, int16_t *res_y);
 #endif
 #ifdef WIIU
 /* A GamePad touch, -0x7fff to 0x7fff across its screen, to the core's
