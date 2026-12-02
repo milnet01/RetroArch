@@ -1908,6 +1908,13 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   2026-11-30: #20166 (strftime_am_pm_test in a 24-hour locale) merged
   upstream 2026-11-23T18:35Z (gh pr view). The website's stats server
   reported it; no message to send.
+  2026-12-02 (user asked for PRs that help libretro): opened #20228
+  (pr/multichannel-test-wait, 4f1800b175; fork 3f02c44e7a; on master
+  58f700e57e: 9 of 10 failed before, 0 of 10 after) and #20229
+  (pr/menu-refresh-cursor, 2629e297c6; RETR-0065, -0079 and -0082 as one
+  commit with comment fixes from review-readability; red on master,
+  green on the branch). Not sent: the ui_companion_driver_log_active
+  TSan race (needs a companion-lifecycle redesign, not a small fix).
   **Layman:** Many fork fixes would help the official project too; sending them upstream shrinks the gap we have to maintain.
   Kind: chore.
 
@@ -3441,6 +3448,8 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   is RETR-0081's rmp3_gapless_test mpeg2_22k case. Installed in
   RetroArch/retroarch (previous build kept as retroarch.2026-11-30);
   refresh-cases.sh on the installed copy: 5/5 PASS.
+  2026-12-02: sent upstream with RETR-0065 and -0079 as #20229 (comments
+  clarified in the PR copy; fork code otherwise the same).
   **Layman:** Some menus still threw the cursor back to the top (or to the ticked option) when something finished in the background; now every menu keeps its place.
   Kind: fix.
   Source: user-request-2026-11-30.
@@ -3480,6 +3489,10 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   retroarch.2026-11-30-8b03a43cb4. Upstream PR candidates, not yet
   offered: the discrete_multichannel_test 1 ms wait (3f02c44e7a) and
   the ui_companion_driver_log_active race.
+  2026-12-02: the 1 ms wait went upstream as #20228. The companion log
+  race was not sent: upstream's relaxed-atomic design accepts stale
+  reads of wimp/wimp_data, and a fix covering desktop menu on needs a
+  lifecycle change. The TSan suppression in local-CI.sh stays.
   **Layman:** Some automatic checks fail even without our changes, so pushes have to skip them until they are fixed.
   Kind: fix.
   Source: gate-2026-11-30.
