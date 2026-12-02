@@ -3457,6 +3457,22 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
     frames beside it".
   - pyrowave-frontend-source: "xvfb-run: Xvfb failed to start" under act.
   Check each against upstream master first; fix only what is ours.
+  2026-12-02, on local/fixes-2026-09 (not yet pushed):
+  - Pad icon and Qt6 QDockWidget: upstream's, fixed by upstream
+    a3a4053527 and 85eb739470; weekly merge 9a9c1e7be3 brings both.
+  - discrete_multichannel_test: upstream's test, too fast for this CPU
+    (plain build failed 9 of 10). 3f02c44e7a: core thread waits 1 ms
+    per submit; 0 of 10 failed. Upstream PR candidate.
+  - pyrowave Xvfb: xvfb-run kills Xvfb without waiting; the next
+    `-n 99` finds the display held. 4d50031a3d: local-CI xvfb-run shim
+    waits for it. All PyroWave steps then passed.
+  - autoconf TSan (seen once Qt compiled): upstream race,
+    ui_companion_driver_init_first vs ui_companion_driver_log_active.
+    GitHub's runner has no Qt; our act image does. 4d50031a3d
+    suppresses that one function; suite ALL PASS. Upstream PR
+    candidate.
+  All six jobs pass. Push gate 4d50031a3d: all pass but samples-tasks'
+  mingw half, as wintest (192.168.0.102) was unreachable.
   **Layman:** Some automatic checks fail even without our changes, so pushes have to skip them until they are fixed.
   Kind: fix.
   Source: gate-2026-11-30.
