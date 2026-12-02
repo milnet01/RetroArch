@@ -3445,7 +3445,7 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   Kind: fix.
   Source: user-request-2026-11-30.
 
-- 📋 [RETR-0083] **CI — Four gate jobs fail on cfdae8e296 without any change of ours.**
+- ✅ [RETR-0083] **CI — Four gate jobs fail on cfdae8e296 without any change of ours.**
   Found 2026-11-30 when RETR-0080 touched menu/msg_hash files and the
   gate selected these jobs; re-run on cfdae8e296, all fail the same:
   - menu-media rgui-media and audio-track-menus: MaterialUI "Port N
@@ -3473,6 +3473,13 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
     candidate.
   All six jobs pass. Push gate 4d50031a3d: all pass but samples-tasks'
   mingw half, as wintest (192.168.0.102) was unreachable.
+  Shipped 2026-12-02: pushed 4d50031a3d through the gate (all PASS;
+  samples-tasks' mingw step failed once on core_signature_test's
+  MoveFileExA right after wintest woke, passed on the retry with no
+  change). Installed as RetroArch/retroarch; previous kept as
+  retroarch.2026-11-30-8b03a43cb4. Upstream PR candidates, not yet
+  offered: the discrete_multichannel_test 1 ms wait (3f02c44e7a) and
+  the ui_companion_driver_log_active race.
   **Layman:** Some automatic checks fail even without our changes, so pushes have to skip them until they are fixed.
   Kind: fix.
   Source: gate-2026-11-30.
