@@ -2441,6 +2441,15 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   Set Core Association and Load Content's load-with-core list,
   filtered by the playlist db_name against each core's .info
   databases, with today's list plus a one-line note as fallback.
+  Built 2026-12-03 in 437c77203d (local/fixes-2026-09; gated push
+  running). Set Core Association filters by the entry's db_name
+  against each core's .info databases, with today's list plus a note
+  row as fallback. Load Content's "load with core" list is unchanged:
+  checked, its two callers (file_load_with_detect_core_wrapper,
+  action_ok_load_archive_detect_core) are the file browser, where no
+  playlist names the system, so the 2026-11-23 "both screens" choice
+  covers the playlist screen only. Headless proof in the commit body.
+  Not yet: install, and an upstream PR.
   **Layman:** When you pick a core to run a game, RetroArch should only offer cores that emulate that game's console, not every core you have installed.
   Kind: feature.
   Source: user-request-2026-10-20.
@@ -2714,7 +2723,7 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   Source: close-findings 2026-10-22 (replay/input group).
   Lanes: replay.
 
-- 📋 [RETR-0052] **LOW — Which replay checkpoint failures end playback is unstated.**
+- ✅ [RETR-0052] **LOW — Which replay checkpoint failures end playback is unstated.**
   Readability finding L5 Q5 (MEDIUM), review 2026-10-21
   (docs/private/reviews/2026-10-21-findings/review-readability-fork/return-L5-input-replay.md).
   bsv_movie_load_checkpoint sets BSV_FLAG_MOVIE_END itself on an
@@ -2738,6 +2747,17 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   Decided 2026-11-23 by me under the user's 2026-11-21 delegation
   of technical questions: take the recommendation (end playback only
   when the caller asks).
+  Shipped 2026-12-02 in 30726f381e (local/fixes-2026-09, pushed, gate
+  all PASS). bsv_movie_load_checkpoint no longer raises MOVIE_END on
+  its three own failures (sizes disagree, out of memory, truncated
+  read); one comment above it states the rule: the caller decides.
+  Playback (end_movie true) still ends the movie on any failure; a
+  seek (end_movie false) now reports "seek failed" and plays on for
+  every kind of damage, where before only some kinds ended it.
+  Red/green: bsv_checkpoint_bounds_test and bsv_replay_init_test
+  (new damage_end_rule lane) failed 3 checks before, pass after in
+  the four Linux-samples-tasks.yml configurations; bsv_statestream_test
+  passes. Upstream has the same split: an upstream PR candidate.
   **Layman:** When a replay file is damaged, some kinds of damage stop playback at once and others leave it to the caller, and nothing says why.
   Kind: review-fix.
   Source: close-findings 2026-10-22 (replay/input group).
@@ -3299,11 +3319,21 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   Kind: investigate.
   Source: user-decision-2026-11-12.
 
-- 📋 [RETR-0078] **INVESTIGATE — Going back to Main Menu lands on its first entry, not the one you left from.**
+- ✅ [RETR-0078] **INVESTIGATE — Going back to Main Menu lands on its first entry, not the one you left from.**
   Split from RETR-0065 (noted there 2026-11-04, not yet looked at).
   Reproduce headless first with the ra-cursor harness (MENU a / b,
   then MENU show's SELECTED), and check upstream behaviour before
   treating it as a defect.
+  2026-12-02: not reproduced on the installed build (4d50031a3d),
+  headless with the ra-cursor harness (Ozone, null video). Back from
+  Main Menu > Playlists / Information lands on the row left from (2,
+  4); back two levels (Information > System Information) lands on 4;
+  four forced Main Menu rebuilds (refresh.gdb, flags offset rechecked
+  at 10088; rebuild type 34 = DISPLAYLIST_MAIN_MENU) kept the cursor
+  at 4 and then 6. DISPLAYLIST_MAIN_MENU never sets MD_FLAG_NEED_CLEAR.
+  The 2026-11-04 sighting came during a core update, before the
+  cursor-on-rebuild fixes RETR-0065, RETR-0079 and RETR-0082 shipped;
+  those most likely cover it. Closed as investigated, no change.
   **Layman:** When you back out to the Main Menu, the cursor starts at the top instead of on the item you came from.
   Kind: investigate.
   Source: user-report-2026-11-04.
