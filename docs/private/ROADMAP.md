@@ -3628,6 +3628,14 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   scratch allocation for decoded data logs nothing. (Lead "loader ends
   the movie itself" is fixed by our open #20232.)
   Lane return: /mnt/Emulators/.claude/Scratchpad/RetroArch/review-readability-0084/lane-1.return.md (scratch).
+  2026-12-03: fixed as 2d7c66550e on local/fixes-2026-09. Three leads
+  were real: statestream decoder read the old cur_save_size (size now
+  recorded before decoding), raw load left cur_save_valid set, skip
+  ignored its seek (now bsv_movie_skip_forward). Scratch-alloc and
+  decode failures log; dead NULL assignments gone; Q5 comment added;
+  bounds-test copy synced, enum in production order. 4 new assertions
+  red then green. Gated push queued (cc-job ra-push-0085). Upstream PR
+  waits on #20232 (same function).
   **Layman:** The replay loader uses one number for two different things, which makes the next change to it easy to get wrong; plus small tidy-ups.
   Kind: review-fix.
   Source: review-readability-2026-12-03.
