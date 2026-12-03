@@ -526,6 +526,12 @@ if [ "$DEFAULT_RUN" -eq 1 ]; then
             case "$j" in act:Windows-wine-*)
                 CHANGED_RESULTS+=("SKIP  $j (Windows machine instead; by name to run it)")
                 continue ;;
+            # Boots a FreeBSD VM (vmactions/freebsd-vm), which act's
+            # rootless container cannot; its Linux and mingw legs still
+            # run. Skipped by the user's choice, 2026-12-03.
+            act:mdns.yml:freebsd)
+                CHANGED_RESULTS+=("SKIP  $j (needs a FreeBSD VM; GitHub runs it)")
+                continue ;;
             esac
             n=$((n + 1))
             if [ "$CHANGED_MAX" -gt 0 ] && [ "$n" -gt "$CHANGED_MAX" ]; then
