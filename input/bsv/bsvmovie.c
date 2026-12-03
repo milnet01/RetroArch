@@ -630,7 +630,7 @@ static uint8_t *bsv_movie_scratch(bsv_movie_t *handle, unsigned i,
 
 /* Never ends playback itself: on any failure it returns false and
  * the caller decides.  Playback ends a movie that fails here; a seek
- * reports the failure and plays on. */
+ * plays on. */
 bool bsv_movie_load_checkpoint(bsv_movie_t *handle, uint8_t compression,
       uint8_t encoding,replay_checkpoint_behavior checkpoint_behavior)
 {
