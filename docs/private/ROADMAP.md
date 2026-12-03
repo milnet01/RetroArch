@@ -229,6 +229,10 @@ Tool gaps: clang-tidy + clazy not run (no `compile_commands.json` — install `b
   after under gcc and clang. gcc's UBSan misses it, so Makefile.test also
   runs the test under clang when present. Gated push queued (cc-job
   ra-push-s0151). Upstream PR next.
+  2026-12-03: opened upstream PR #20237 (pr/rjson-open-buffer-null,
+  58d50d20ac). Its readability lane's two LOW findings (a layout comment,
+  one Makefile source list, plus a separate clang output name) are in the
+  PR only; carry them to local/fixes-2026-09 once ra-push-s0151 ends.
   **Layman:** A small unsafe step in borrowed JSON-reading code; it has to be fixed in the original project, not here.
   Kind: audit-fix.
 
@@ -1942,6 +1946,9 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   and #20232 (RETR-0052, replay checkpoint failures), user-approved.
   #20228 merged 2026-12-03. Open: #19992, #19993, #20229, #20231,
   #20232; issue #20208.
+  2026-12-03: opened #20237 (RETR-S0151). Checked #19992, #19993, #20229,
+  #20231, #20232, #20234 and issue #20208: all open, no comments or
+  reviews. #19992/#19993 still show the red runner checks noted 2026-11-05.
   **Layman:** Many fork fixes would help the official project too; sending them upstream shrinks the gap we have to maintain.
   Kind: chore.
 
