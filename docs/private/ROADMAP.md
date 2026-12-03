@@ -3557,7 +3557,7 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   Kind: fix.
   Source: gate-2026-11-30.
 
-- 📋 [RETR-0084] **LOW — bsv_movie_load_checkpoint records cur_save_size before its malloc succeeds.**
+- ✅ [RETR-0084] **LOW — bsv_movie_load_checkpoint records cur_save_size before its malloc succeeds.**
   Readability lane before upstream PR #20232 (2026-12-03), Q1 HIGH
   on code the PR does not touch. bsv_movie_load_checkpoint sets
   handle->cur_save_size = size before malloc; on failure the size stays
@@ -3567,6 +3567,11 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   from the malloc result, and mirror it in
   samples/tasks/bsv_checkpoint/bsv_checkpoint_bounds_test.c's verbatim
   copy. Same on upstream master; an upstream PR candidate.
+  Shipped 2026-12-03: ca2e02c994 on local/fixes-2026-09 (gate all PASS,
+  pushed). The size is recorded from the malloc result; the test copy
+  follows, with a new lane that fails the copy's malloc (red before, green
+  after, ASan+UBSan clean). Not installed: the player build is unchanged
+  until the next refresh. Upstream PR awaits the user's pick.
   **Layman:** A replay-file loader writes down a buffer size before it knows the buffer exists; harmless today, but a nearby comment wrongly copies it as the model.
   Kind: review-fix.
   Source: review-readability-2026-12-03.
