@@ -3452,6 +3452,8 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   that. After: 0 reports on INV-4 (with and without a cached console
   set) and on INV-6 (cancelled at 7/300 when the game started).
   Pushed 2026-12-03 with the gate all PASS (incl. linux-tsan-samples).
+  Installed 2026-12-03 with RETR-0052 and RETR-0084 (previous kept as
+  retroarch.2026-12-02-4079b8a0ec).
   **Layman:** A trophy marker next to each game that has achievements, so you know before you start it.
   Kind: feature.
   Source: user-request-2026-11-30.
