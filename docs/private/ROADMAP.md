@@ -208,13 +208,20 @@ Tool gaps: clang-tidy + clazy not run (no `compile_commands.json` — install `b
   `ai/game_ai.c:153, 182-184`. _(Bundle 47 — fixed in `54fc62b5c5` on `local/fixes-2026-04`. Mechanical migration: strcpy → strlcpy(dst, src, sizeof(dst)) at the `game_ai_load` site; strcpy + 2× strcat → strlcpy + 2× strlcat at `game_ai_think`'s data_path build-up, each bounded against the 1024-byte stack buffer. File already includes `<compat/strl.h>`. Module is opt-in (`HAVE_GAME_AI=0` in default config); standalone compile clean with `-Wall -Wsign-compare`.)_
   Kind: implement.
 
-- 💭 [RETR-S0150] **LOW — `backend->compressed_file_read` derefs NULL backend.**
+- 🚫 [RETR-S0150] **LOW — `backend->compressed_file_read` derefs NULL backend.**
   `libretro-common/file/archive_file.c:555-557`. Vendored — patch upstream and re-vendor.
+  2026-12-03 review: fixed upstream by c2d74487dd (2026-08-26,
+  archive_file: fail compressed reads with no backend behind them),
+  already on upstream/master and our branches.
   **Layman:** A possible crash in borrowed archive-reading code; it has to be fixed in the original project, not here.
   Kind: audit-fix.
 
-- 💭 [RETR-S0151] **LOW — `(json + 1)` arithmetic before NULL check.**
+- 📋 [RETR-S0151] **LOW — `(json + 1)` arithmetic before NULL check.**
   `libretro-common/formats/json/rjson.c:971-975`. Vendored.
+  2026-12-03 review: still live on ra-fixes and upstream/master
+  (rjson_open_buffer computes json + 1 before the NULL check). Fix: move
+  the ud line after the check; libretro-common, so carry as an upstream
+  PR.
   **Layman:** A small unsafe step in borrowed JSON-reading code; it has to be fixed in the original project, not here.
   Kind: audit-fix.
 
@@ -1034,18 +1041,27 @@ Re-run with `compile_commands.json` (generated via `bear -- make -j$(nproc)` aft
   _(Fixed `6423760b01` — the categories array was sized by `_len` (options count) but indexed by `cats_size` (categories count). Allocate by `cats_size` instead. Cores declaring more categories than options previously heap-wrote past the allocation.)_
   Kind: implement.
 
-- 💭 [RETR-S0154] **CRITICAL — `runahead.c:640, 662` Out-of-bound access preceding heap area.**
+- 🚫 [RETR-S0154] **CRITICAL — `runahead.c:640, 662` Out-of-bound access preceding heap area.**
   Two sites in the input-state-list walk. clang-analyzer's preceding-heap warnings need a concrete reproducer to confirm vs FP — the loop iterates `i = 0` upward against `input_state_list->size` and the deref `data[i]` is bounded. Possible FP from path-sensitive analysis on platform-conditional branches. **Deferred** pending reproducer or deeper inter-procedural look.
+  2026-12-03 review: the cited input-state-list walk no longer exists;
+  runahead.c now uses runahead_input_list with bounded realloc growth
+  and runahead_dense_slot. Nothing left to reproduce.
   **Layman:** A scanner warns of a memory overrun in run-ahead, but the code looks safe; parked until someone can reproduce it.
   Kind: investigate.
 
-- 💭 [RETR-S0155] **CRITICAL — `retroarch.c:435, 1186, 2270` three sites Out-of-bound past `location_drivers[]`.**
+- 🚫 [RETR-S0155] **CRITICAL — `retroarch.c:435, 1186, 2270` three sites Out-of-bound past `location_drivers[]`.**
   Likely **clang-analyzer FPs** — the array is NULL-terminated at definition (`{ ..., &location_null, NULL }`), the iteration `for (d = 0; location_drivers[d]; d++)` is correctly NULL-guarded, and `find_driver_nonempty` only returns indices 0..N-1. **Deferred** unless a reproducer surfaces.
+  2026-12-03 review: false positive. All location_drivers reads are
+  sentinel-guarded; the one site the checker still flags carries a
+  reasoned NOLINT (468b6d4ec2, reworded 5cd709a0a0).
   **Layman:** A scanner warns of reading past a list of location drivers, but the list is properly ended; likely a false alarm.
   Kind: investigate.
 
-- 💭 [RETR-S0156] **CRITICAL — `tasks/task_translation.c:177` Out-of-bound past `translation_drivers[]`.**
+- 🚫 [RETR-S0156] **CRITICAL — `tasks/task_translation.c:177` Out-of-bound past `translation_drivers[]`.**
   Same FP class as the location-drivers item above.
+  2026-12-03 review: false positive. driver lookup in
+  tasks/task_translation.c loops `translation_drivers[i]` until the NULL
+  sentinel; no out-of-bounds read.
   **Layman:** Same likely false alarm as the location-driver warning, in the translation feature.
   Kind: investigate.
 
@@ -3291,7 +3307,7 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   Kind: perf.
   Source: user-request-2026-11-05.
 
-- 💭 [RETR-0070] **local-CI.sh act image: prune superseded image tags and cache apt downloads for rebuilds.**
+- 📋 [RETR-0070] **local-CI.sh act image: prune superseded image tags and cache apt downloads for rebuilds.**
   Each change to the act image inputs builds a new localhost/local-ci-act
   tag and leaves the old ones. On 2026-11-11 eight old tags were removed by
   hand (user approved), plus a leftover image-build container and two
@@ -3299,6 +3315,8 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   local-ci-act tags other than the current one; (2) keep an apt download
   cache on /mnt for image rebuilds. Measure rebuild time before and after,
   one lever per change, as RETR-0069 did.
+  2026-12-03 review: our own tooling, no hardware or upstream
+  dependency; implementable here.
   **Layman:** Stop old copies of the local test image piling up on disk, and make rebuilding it faster.
   Kind: chore.
   Source: RETR-0069 follow-up, 2026-11-11.
