@@ -1,6 +1,6 @@
 <!-- ants-roadmap-format: 1 -->
 <!-- Generated from the Ants Terminal roadmap store. Edit it with roadmap_log; hand edits are discarded by the next write. -->
-<!-- ants-roadmap-id-high-water: RETR=83 RETR#S=160 -->
+<!-- ants-roadmap-id-high-water: RETR=84 RETR#S=160 -->
 
 # RetroArch Fork — Roadmap
 
@@ -1915,6 +1915,10 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   commit with comment fixes from review-readability; red on master,
   green on the branch). Not sent: the ui_companion_driver_log_active
   TSan race (needs a companion-lifecycle redesign, not a small fix).
+  2026-12-03: opened #20231 (RETR-0040, Set Core Association by system)
+  and #20232 (RETR-0052, replay checkpoint failures), user-approved.
+  #20228 merged 2026-12-03. Open: #19992, #19993, #20229, #20231,
+  #20232; issue #20208.
   **Layman:** Many fork fixes would help the official project too; sending them upstream shrinks the gap we have to maintain.
   Kind: chore.
 
@@ -2466,6 +2470,10 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   commits do not touch it), and the retry passed. Installed as
   RetroArch/retroarch; previous kept as retroarch.2026-12-02-4d50031a3d.
   Upstream PR: offered, not yet opened.
+  2026-12-03: offered upstream as RetroArch PR #20231 (branch
+  pr/core-assoc-system, 50ad4a8748, on upstream master 9fdac149b1).
+  Pre-PR readability lane: no findings; its two leads checked and
+  refuted. ra-pr build clean.
   **Layman:** When you pick a core to run a game, RetroArch should only offer cores that emulate that game's console, not every core you have installed.
   Kind: feature.
   Source: user-request-2026-10-20.
@@ -2774,6 +2782,12 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   (new damage_end_rule lane) failed 3 checks before, pass after in
   the four Linux-samples-tasks.yml configurations; bsv_statestream_test
   passes. Upstream has the same split: an upstream PR candidate.
+  2026-12-03: offered upstream as RetroArch PR #20232 (branch
+  pr/replay-checkpoint-end, d7113f985b, on upstream master 9fdac149b1).
+  Pre-PR readability lane found the new comment's "a seek reports the
+  failure" untrue (bsv_movie_scan_to stops silently on a failed
+  checkpoint); comment fixed on the PR and in the fork (4b8e93845d).
+  Replay sample tests pass on the PR branch, plain and ASan+UBSan.
   **Layman:** When a replay file is damaged, some kinds of damage stop playback at once and others leave it to the caller, and nothing says why.
   Kind: review-fix.
   Source: close-findings 2026-10-22 (replay/input group).
@@ -3542,6 +3556,20 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   **Layman:** Some automatic checks fail even without our changes, so pushes have to skip them until they are fixed.
   Kind: fix.
   Source: gate-2026-11-30.
+
+- 📋 [RETR-0084] **LOW — bsv_movie_load_checkpoint records cur_save_size before its malloc succeeds.**
+  Readability lane before upstream PR #20232 (2026-12-03), Q1 HIGH
+  on code the PR does not touch. bsv_movie_load_checkpoint sets
+  handle->cur_save_size = size before malloc; on failure the size stays
+  with a NULL buffer. The other grow-cur_save sites set the size only
+  once a buffer exists, and one of them says "as
+  bsv_movie_load_checkpoint does", which is false. Fix: record the size
+  from the malloc result, and mirror it in
+  samples/tasks/bsv_checkpoint/bsv_checkpoint_bounds_test.c's verbatim
+  copy. Same on upstream master; an upstream PR candidate.
+  **Layman:** A replay-file loader writes down a buffer size before it knows the buffer exists; harmless today, but a nearby comment wrongly copies it as the model.
+  Kind: review-fix.
+  Source: review-readability-2026-12-03.
 
 ### 📝 Cold-eyes 2026-07-04
 
