@@ -2450,6 +2450,15 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   playlist names the system, so the 2026-11-23 "both screens" choice
   covers the playlist screen only. Headless proof in the commit body.
   Not yet: install, and an upstream PR.
+  2026-12-03: NOT YET PUSHED. local/fixes-2026-09 is 3 commits ahead
+  of origin: 437c77203d (this feature), 88e3370875 (cheat_user_dir_test
+  stand-in for core_info_get_current_core, broken since ff002ee15a /
+  RETR-0026), 4079b8a0ec (local-CI.sh skips act:mdns.yml:freebsd in the
+  default run, user's choice 2026-12-03). Second gate run of 88e3370875:
+  28 PASS, only mdns freebsd FAIL (FreeBSD VM, impossible under act).
+  Third push (with the skip) stopped by the user for a shutdown. Next:
+  wake wintest, push again, then install the build and open the
+  upstream PR.
   **Layman:** When you pick a core to run a game, RetroArch should only offer cores that emulate that game's console, not every core you have installed.
   Kind: feature.
   Source: user-request-2026-10-20.
