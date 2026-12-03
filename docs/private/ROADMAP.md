@@ -1,6 +1,6 @@
 <!-- ants-roadmap-format: 1 -->
 <!-- Generated from the Ants Terminal roadmap store. Edit it with roadmap_log; hand edits are discarded by the next write. -->
-<!-- ants-roadmap-id-high-water: RETR=84 RETR#S=160 -->
+<!-- ants-roadmap-id-high-water: RETR=85 RETR#S=160 -->
 
 # RetroArch Fork — Roadmap
 
@@ -3579,7 +3579,35 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   follows, with a new lane that fails the copy's malloc (red before, green
   after, ASan+UBSan clean). Not installed: the player build is unchanged
   until the next refresh. Upstream PR awaits the user's pick.
+  Opened upstream 2026-12-03 as RetroArch PR #20234
+  (pr/replay-checkpoint-size, f109a7814c) with the user's OK; pre-PR
+  readability lane: no findings on its lines, the rest filed as
+  RETR-0085.
   **Layman:** A replay-file loader writes down a buffer size before it knows the buffer exists; harmless today, but a nearby comment wrongly copies it as the model.
+  Kind: review-fix.
+  Source: review-readability-2026-12-03.
+
+- 📋 [RETR-0085] **MEDIUM — bsv_movie_load_checkpoint: cur_save_size means both buffer room and state length; three LOW readability items and four leads.**
+  Readability lane before upstream PR for RETR-0084 (2026-12-03), on
+  bsv_movie_load_checkpoint and its bounds-test copy (upstream master).
+  Not on the PR's lines; all premises checked by reading.
+  MEDIUM Q3: cur_save_size is compared as the buffer's room (the grow
+  test) but set to the loaded state's length after decoding; the
+  statestream decoder reads it as the state length before that. Split
+  capacity from length, or say which meaning holds where.
+  LOW Q5: CPBEHAVIOR_UPDATE skips a raw checkpoint but decodes a
+  statestream one; no comment says why.
+  LOW Q4: the bounds test's replay_checkpoint_behavior stand-in is in
+  reverse order under a "Production values" comment.
+  LOW Q4: compressed_data = NULL and encoded_data = NULL in the decode
+  switch hand over nothing (exit frees neither).
+  Leads for review-code (unchecked): statestream decode uses the old
+  cur_save_size before the new size is recorded; a raw load leaves
+  cur_save_valid as it was; the skip seek's result is ignored; a failed
+  scratch allocation for decoded data logs nothing. (Lead "loader ends
+  the movie itself" is fixed by our open #20232.)
+  Lane return: /mnt/Emulators/.claude/Scratchpad/RetroArch/review-readability-0084/lane-1.return.md (scratch).
+  **Layman:** The replay loader uses one number for two different things, which makes the next change to it easy to get wrong; plus small tidy-ups.
   Kind: review-fix.
   Source: review-readability-2026-12-03.
 
