@@ -3608,7 +3608,7 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   Kind: review-fix.
   Source: review-readability-2026-12-03.
 
-- 📋 [RETR-0085] **MEDIUM — bsv_movie_load_checkpoint: cur_save_size means both buffer room and state length; three LOW readability items and four leads.**
+- ✅ [RETR-0085] **MEDIUM — bsv_movie_load_checkpoint: cur_save_size means both buffer room and state length; three LOW readability items and four leads.**
   Readability lane before upstream PR for RETR-0084 (2026-12-03), on
   bsv_movie_load_checkpoint and its bounds-test copy (upstream master).
   Not on the PR's lines; all premises checked by reading.
@@ -3636,6 +3636,8 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   bounds-test copy synced, enum in production order. 4 new assertions
   red then green. Gated push queued (cc-job ra-push-0085). Upstream PR
   waits on #20232 (same function).
+  2026-12-03: 2d7c66550e pushed, gate all PASS. Upstream PR after #20232
+  merges; installed player not yet refreshed.
   **Layman:** The replay loader uses one number for two different things, which makes the next change to it easy to get wrong; plus small tidy-ups.
   Kind: review-fix.
   Source: review-readability-2026-12-03.
