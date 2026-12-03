@@ -2415,7 +2415,7 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   Kind: feature.
   Source: user-request-2026-10-20.
 
-- 📋 [RETR-0040] **FEATURE — Core choice for a game lists only the cores for that game's system.**
+- ✅ [RETR-0040] **FEATURE — Core choice for a game lists only the cores for that game's system.**
   User request 2026-10-20. When choosing a core for a game, every
   installed core should not be offered; only the relevant ones. The user
   accepts that this relies on cores declaring their systems properly.
@@ -2459,6 +2459,13 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   Third push (with the skip) stopped by the user for a shutdown. Next:
   wake wintest, push again, then install the build and open the
   upstream PR.
+  Shipped 2026-12-03: pushed 437c77203d, 88e3370875 and 4079b8a0ec
+  (local/fixes-2026-09 at 4079b8a0ec). Gate: all PASS, mdns freebsd
+  SKIP; the first attempt failed only samples-tasks' mingw step on
+  core_signature_test's MoveFileExA under Wine (second time seen; our
+  commits do not touch it), and the retry passed. Installed as
+  RetroArch/retroarch; previous kept as retroarch.2026-12-02-4d50031a3d.
+  Upstream PR: offered, not yet opened.
   **Layman:** When you pick a core to run a game, RetroArch should only offer cores that emulate that game's console, not every core you have installed.
   Kind: feature.
   Source: user-request-2026-10-20.
