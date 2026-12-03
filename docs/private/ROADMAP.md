@@ -3444,6 +3444,13 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   QDockWidget, samples-audio discrete_multichannel, pyrowave Xvfb
   start), see the new CI bullet. Installed as RetroArch/retroarch
   (previous kept as retroarch.2026-11-30-56d45bd161).
+  INV-7 TSan run 2026-12-03 (TSan build of ca2e02c994, --disable-qt):
+  the INV-4 recipe reported one race, the scan task reading runloop
+  flags (CORE_RUNNING) while runloop_check_state wrote FOCUSED. Fixed as
+  8033e86241 on local/fixes-2026-09: the main loop sets an atomic
+  (rcheevos_playlist_core_ran) on each core frame and the task reads
+  that. After: 0 reports on INV-4 (with and without a cached console
+  set) and on INV-6 (cancelled at 7/300 when the game started).
   **Layman:** A trophy marker next to each game that has achievements, so you know before you start it.
   Kind: feature.
   Source: user-request-2026-11-30.
