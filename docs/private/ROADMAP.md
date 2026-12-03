@@ -222,6 +222,13 @@ Tool gaps: clang-tidy + clazy not run (no `compile_commands.json` — install `b
   (rjson_open_buffer computes json + 1 before the NULL check). Fix: move
   the ud line after the check; libretro-common, so carry as an upstream
   PR.
+  2026-12-03: fixed as 2095dffd91 on local/fixes-2026-09: the ud
+  address is taken after the NULL check. New test
+  test/formats/rjson_oom_test fails the malloc; red before the fix under
+  clang's UBSan ("applying non-zero offset 1376 to null pointer"), green
+  after under gcc and clang. gcc's UBSan misses it, so Makefile.test also
+  runs the test under clang when present. Gated push queued (cc-job
+  ra-push-s0151). Upstream PR next.
   **Layman:** A small unsafe step in borrowed JSON-reading code; it has to be fixed in the original project, not here.
   Kind: audit-fix.
 
