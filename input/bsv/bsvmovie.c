@@ -674,11 +674,18 @@ bool bsv_movie_load_checkpoint(bsv_movie_t *handle, uint8_t compression,
       ret = false;
       goto exit;
    }
+   /* An update still decodes a statestream checkpoint: later ones name
+    * the blocks it adds, so the indexes must keep in step with the
+    * file.  A raw checkpoint adds none, and is skipped. */
    if (       checkpoint_behavior == REPLAY_CPBEHAVIOR_SKIP
          || ((checkpoint_behavior == REPLAY_CPBEHAVIOR_UPDATE)
          &&    encoding == REPLAY_CHECKPOINT2_ENCODING_RAW))
    {
-      intfstream_seek(handle->file, compressed_encoded_size, SEEK_CUR);
+      if (!bsv_movie_skip_forward(handle->file, compressed_encoded_size))
+      {
+         RARCH_ERR("[Replay] Truncated checkpoint\n");
+         ret = false;
+      }
       goto exit;
    }
 
@@ -706,6 +713,12 @@ bool bsv_movie_load_checkpoint(bsv_movie_t *handle, uint8_t compression,
       ret = false;
       goto exit;
    }
+   /* From here cur_save is this checkpoint's, and the statestream
+    * decoder reads cur_save_size as its length; the buffer may be
+    * larger, left by an earlier state.  last_save_size stays: it
+    * describes last_save, which loading does not touch and the
+    * recorder later swaps back in. */
+   handle->cur_save_size = size;
    if (intfstream_read(handle->file, compressed_data,
        compressed_encoded_size) != (int64_t)compressed_encoded_size)
    {
@@ -717,7 +730,6 @@ bool bsv_movie_load_checkpoint(bsv_movie_t *handle, uint8_t compression,
    {
       case REPLAY_CHECKPOINT2_COMPRESSION_NONE:
          encoded_data = compressed_data;
-         compressed_data = NULL;
          break;
 #ifdef HAVE_ZLIB
       case REPLAY_CHECKPOINT2_COMPRESSION_ZLIB:
@@ -729,10 +741,17 @@ bool bsv_movie_load_checkpoint(bsv_movie_t *handle, uint8_t compression,
                   : bsv_movie_scratch(handle, 0, encoded_size ? encoded_size : 1);
             /* Decoded short of its header's size, the rest of the
              * state would be whatever the buffer held */
-            if (!encoded_data || uncompress(encoded_data, &uncompressed_size_zlib,
+            if (!encoded_data)
+            {
+               RARCH_ERR("[Replay] Out of memory for checkpoint\n");
+               ret = false;
+               goto exit;
+            }
+            if (uncompress(encoded_data, &uncompressed_size_zlib,
                 compressed_data, compressed_encoded_size) != Z_OK
                 || uncompressed_size_zlib != encoded_size)
             {
+               RARCH_ERR("[Replay] Checkpoint failed to decompress\n");
                ret = false;
                goto exit;
             }
@@ -753,14 +772,21 @@ bool bsv_movie_load_checkpoint(bsv_movie_t *handle, uint8_t compression,
             encoded_data = (encoding == REPLAY_CHECKPOINT2_ENCODING_RAW)
                   ? handle->cur_save
                   : bsv_movie_scratch(handle, 0, encoded_size ? encoded_size : 1);
-            if (!encoded_data || rzstd_decode(encoded_data, encoded_size,
+            if (!encoded_data)
+            {
+               RARCH_ERR("[Replay] Out of memory for checkpoint\n");
+               ret = false;
+               goto exit;
+            }
+            if (rzstd_decode(encoded_data, encoded_size,
                      compressed_data, compressed_encoded_size,
                      &uncompressed_size_big) != RZSTD_PROCESS_END
                   || uncompressed_size_big != encoded_size)
-               {
-                  ret = false;
-                  goto exit;
-               }
+            {
+               RARCH_ERR("[Replay] Checkpoint failed to decompress\n");
+               ret = false;
+               goto exit;
+            }
             break;
          }
 #endif
@@ -772,13 +798,13 @@ bool bsv_movie_load_checkpoint(bsv_movie_t *handle, uint8_t compression,
    switch (encoding)
    {
       case REPLAY_CHECKPOINT2_ENCODING_RAW:
-         size = encoded_size;
          /* If decompression wasn't zerocopy, need to copy here;
             otherwise decoding is also free */
          if (handle->cur_save != encoded_data)
             memcpy(handle->cur_save, encoded_data, size);
-         else
-            encoded_data = NULL;
+         /* The whole state is replaced, so cur_save no longer matches
+          * the statestream superblock sequence. */
+         handle->cur_save_valid = false;
          break;
 #ifdef HAVE_STATESTREAM
       case REPLAY_CHECKPOINT2_ENCODING_STATESTREAM:
@@ -798,10 +824,6 @@ bool bsv_movie_load_checkpoint(bsv_movie_t *handle, uint8_t compression,
          ret = false;
          goto exit;
    }
-   /* cur_save now holds this checkpoint's state.  last_save_size stays:
-    * it describes last_save, which loading does not touch and the
-    * recorder later swaps back in. */
-   handle->cur_save_size  = size;
    if (checkpoint_behavior != REPLAY_CPBEHAVIOR_DESERIALIZE)
       goto exit;
    handle->checkpoint_ready = true;
