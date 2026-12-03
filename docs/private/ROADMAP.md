@@ -1,6 +1,6 @@
 <!-- ants-roadmap-format: 1 -->
 <!-- Generated from the Ants Terminal roadmap store. Edit it with roadmap_log; hand edits are discarded by the next write. -->
-<!-- ants-roadmap-id-high-water: RETR=85 RETR#S=160 -->
+<!-- ants-roadmap-id-high-water: RETR=86 RETR#S=160 -->
 
 # RetroArch Fork — Roadmap
 
@@ -233,6 +233,11 @@ Tool gaps: clang-tidy + clazy not run (no `compile_commands.json` — install `b
   58d50d20ac). Its readability lane's two LOW findings (a layout comment,
   one Makefile source list, plus a separate clang output name) are in the
   PR only; carry them to local/fixes-2026-09 once ra-push-s0151 ends.
+  2026-12-03: gated push of 2095dffd91 FAILED twice on one job only,
+  joypad-bridge-web (node Permission denied in the act container), filed
+  as RETR-0086. 2095dffd91 is committed on local/fixes-2026-09 but NOT
+  pushed. Do not add the PR's tidy-ups to the fork until it is pushed: a
+  new commit makes the whole gate (about an hour) run again.
   **Layman:** A small unsafe step in borrowed JSON-reading code; it has to be fixed in the original project, not here.
   Kind: audit-fix.
 
@@ -3655,6 +3660,24 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   **Layman:** The replay loader uses one number for two different things, which makes the next change to it easy to get wrong; plus small tidy-ups.
   Kind: review-fix.
   Source: review-readability-2026-12-03.
+
+- 📋 [RETR-0086] **act:Linux-samples-input.yml:joypad-bridge-web fails in the local gate: "make: node: Permission denied".**
+  Blocks the push of 2095dffd91 (RETR-S0151), twice on 2026-12-03
+  (runs local-ci.rEABLd and local-ci.q703tP under
+  /mnt/Emulators/.claude/Scratchpad/RetroArch/local-ci/). Every other job
+  passed. emcc builds rwebpad_checked_test.js, then "node
+  ./rwebpad_checked_test.js" exits 127 with Permission denied. No local
+  log of this job passing was found; it likely ran in the gate for the
+  first time because the push touched libretro-common. Leads: the PATH
+  set by setup-emsdk (::set-env PATH and ::add-path name different emsdk
+  directories, one under /tmp), and EMSDK_NODE points at a node emsdk
+  may not have unpacked. Read the job log's "Set up Emscripten" step
+  first. Fix in local-CI.sh or the act image only (the workflow is
+  upstream's). Then retry the push: passed jobs are reused, so only this
+  job reruns.
+  **Layman:** A web-controller test cannot start its JavaScript runner inside the local test container, so it blocks pushes that have nothing to do with it.
+  Kind: fix.
+  Source: gate-failure-2026-12-03.
 
 ### 📝 Cold-eyes 2026-07-04
 
