@@ -1122,10 +1122,19 @@ typedef struct
    bool                  token_rejected;
 } rcheevos_pl_scan_t;
 
+retro_atomic_int_t rcheevos_playlist_core_ran;
+
+/* Main thread only */
 static bool rcheevos_pl_content_running(void)
 {
    return (runloop_state_get_ptr()->flags & RUNLOOP_FLAG_CORE_RUNNING)
       ? true : false;
+}
+
+/* For the task: whether the core has run since the scan started */
+static bool rcheevos_pl_core_ran(void)
+{
+   return retro_atomic_load_acquire_int(&rcheevos_playlist_core_ran) != 0;
 }
 
 static void rcheevos_pl_publish(rcheevos_pl_scan_t *scan)
@@ -1466,7 +1475,7 @@ static void rcheevos_pl_fetch_step(rcheevos_pl_scan_t *scan)
       scan->fetch_request = 0;
    }
 
-   if (rcheevos_pl_content_running())
+   if (rcheevos_pl_core_ran())
    {
       scan->cancelled = true;
       return;
@@ -1595,7 +1604,7 @@ static void rcheevos_pl_task_handler(retro_task_t *task)
             scan->step = PL_STEP_FETCH;
             break;
          }
-         if (rcheevos_pl_content_running())
+         if (rcheevos_pl_core_ran())
          {
             scan->cancelled = true;
             break;
@@ -1778,6 +1787,8 @@ void rcheevos_playlist_marker_scan(playlist_t *playlist)
    task->cleanup  = rcheevos_pl_task_free;
    task->callback = rcheevos_pl_task_done;
    task->flags   |= RETRO_TASK_FLG_MUTE;
+   /* No content runs now (checked above): a set flag is from before */
+   retro_atomic_store_release_int(&rcheevos_playlist_core_ran, 0);
    task_queue_push(task);
    return;
 

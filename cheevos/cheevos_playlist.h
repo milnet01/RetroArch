@@ -20,6 +20,7 @@
 #include <stdint.h>
 
 #include <boolean.h>
+#include <retro_atomic.h>
 #include <retro_common_api.h>
 
 #include "../playlist.h"
@@ -36,6 +37,11 @@ RETRO_BEGIN_DECLS
  * are on, a login token is saved, the marker setting is on and no
  * content is running. Main thread only. */
 void rcheevos_playlist_marker_scan(playlist_t *playlist);
+
+/* Set to 1 by the main loop on each frame the core runs; a scan clears
+ * it when it starts. The scan task stops when it sees it set, and reads
+ * it instead of the runloop's flags, which the main thread writes. */
+extern retro_atomic_int_t rcheevos_playlist_core_ran;
 
 /* Whether the entry with this content path is known to have
  * achievements. Main thread only; never waits on the background task,

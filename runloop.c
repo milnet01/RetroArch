@@ -199,6 +199,7 @@ bool android_get_vfs_authorized_locations(
 #ifdef HAVE_CHEEVOS
 #include "cheevos/cheevos.h"
 #include "cheevos/cheevos_menu.h"
+#include "cheevos/cheevos_playlist.h"
 #endif
 
 #ifdef HAVE_NETWORKING
@@ -10640,6 +10641,9 @@ int runloop_iterate(void)
             goto end;
          }
          runloop_st->flags       |= RUNLOOP_FLAG_CORE_RUNNING;
+#ifdef HAVE_CHEEVOS
+         retro_atomic_store_release_int(&rcheevos_playlist_core_ran, 1);
+#endif
          break;
    }
 
