@@ -216,7 +216,7 @@ Tool gaps: clang-tidy + clazy not run (no `compile_commands.json` — install `b
   **Layman:** A possible crash in borrowed archive-reading code; it has to be fixed in the original project, not here.
   Kind: audit-fix.
 
-- 📋 [RETR-S0151] **LOW — `(json + 1)` arithmetic before NULL check.**
+- ✅ [RETR-S0151] **LOW — `(json + 1)` arithmetic before NULL check.**
   `libretro-common/formats/json/rjson.c:971-975`. Vendored.
   2026-12-03 review: still live on ra-fixes and upstream/master
   (rjson_open_buffer computes json + 1 before the NULL check). Fix: move
@@ -238,6 +238,10 @@ Tool gaps: clang-tidy + clazy not run (no `compile_commands.json` — install `b
   as RETR-0086. 2095dffd91 is committed on local/fixes-2026-09 but NOT
   pushed. Do not add the PR's tidy-ups to the fork until it is pushed: a
   new commit makes the whole gate (about an hour) run again.
+  2026-12-04: 2095dffd91 pushed, with #20237's tidy-ups carried as
+  c945810eb2 (layout comment, RJSON_OOM_TEST_SRC, rjson_oom_test_clang,
+  .gitignore). Gate all PASS after one rerun of linux-tsan-samples
+  (RETR-0072).
   **Layman:** A small unsafe step in borrowed JSON-reading code; it has to be fixed in the original project, not here.
   Kind: audit-fix.
 
@@ -245,6 +249,9 @@ Tool gaps: clang-tidy + clazy not run (no `compile_commands.json` — install `b
   The push of ff002ee15a (2026-11-15, load ~10) failed only on Linux-tsan-samples: pipeline_clocked_test exited 1. The stall case is not the cause: its log tail shows six host stalls, then "ok: the pipe primed again after the stall", and an all-stall run is already inconclusive, not a failure. The failing FAIL: line came earlier and was cut off, because tools/tsan-samples.sh prints only the last 8 lines of a non-TSan failure. A rerun under TSan at the same load passed (rc=0), so the failure is intermittent; the paced or ff-exit lanes are the candidates.
   tools/tsan-samples.sh exists upstream, so it stays unchanged. Next: on the next failure, rerun the test from the gate's kept log directory, or run it under TSan in a loop and grep "FAIL:", to name the lane.
   Meanwhile the push job waits until the 1- and 5-minute load are both under 5.
+  2026-12-04: again on the push of c945810eb2, at load ~20:
+  pipeline_clocked_test showed seven host stalls, then "inconclusive",
+  and the suite reported FAIL. The rerun alone passed.
   **Layman:** An audio timing test fails the push check when the computer is busy, even though nothing is wrong with the code.
   Kind: test.
   Source: gate-failure-2026-11-15.
@@ -3661,7 +3668,7 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   Kind: review-fix.
   Source: review-readability-2026-12-03.
 
-- 🚧 [RETR-0086] **act:Linux-samples-input.yml:joypad-bridge-web fails in the local gate: "make: node: Permission denied".**
+- ✅ [RETR-0086] **act:Linux-samples-input.yml:joypad-bridge-web fails in the local gate: "make: node: Permission denied".**
   Blocks the push of 2095dffd91 (RETR-S0151), twice on 2026-12-03
   (runs local-ci.rEABLd and local-ci.q703tP under
   /mnt/Emulators/.claude/Scratchpad/RetroArch/local-ci/). Every other job
@@ -3682,6 +3689,8 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   local-ci-act:7f4aefcaac7a, green in 4f58f306be49; the job passes
   alone. Gated push of 2095dffd91..c945810eb2 running (full gate: the
   script hash changed).
+  2026-12-04: shipped as 926042f1fd, pushed with c945810eb2;
+  joypad-bridge-web passed in the gate (run local-ci.4NMvXC).
   **Layman:** A web-controller test cannot start its JavaScript runner inside the local test container, so it blocks pushes that have nothing to do with it.
   Kind: fix.
   Source: gate-failure-2026-12-03.
