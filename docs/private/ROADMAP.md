@@ -3661,7 +3661,7 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   Kind: review-fix.
   Source: review-readability-2026-12-03.
 
-- 📋 [RETR-0086] **act:Linux-samples-input.yml:joypad-bridge-web fails in the local gate: "make: node: Permission denied".**
+- 🚧 [RETR-0086] **act:Linux-samples-input.yml:joypad-bridge-web fails in the local gate: "make: node: Permission denied".**
   Blocks the push of 2095dffd91 (RETR-S0151), twice on 2026-12-03
   (runs local-ci.rEABLd and local-ci.q703tP under
   /mnt/Emulators/.claude/Scratchpad/RetroArch/local-ci/). Every other job
@@ -3675,6 +3675,13 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   first. Fix in local-CI.sh or the act image only (the workflow is
   upstream's). Then retry the push: passed jobs are reused, so only this
   job reruns.
+  2026-12-04: cause found. GitHub's ubuntu-latest is now 26.04 (make
+  4.4); the act image is 24.04 with make 4.3, which tries emsdk's node/
+  directory (first on PATH) as the command. Fixed in local-CI.sh as
+  926042f1fd: the image builds GNU make 4.4.1 (sha256 checked). Red in
+  local-ci-act:7f4aefcaac7a, green in 4f58f306be49; the job passes
+  alone. Gated push of 2095dffd91..c945810eb2 running (full gate: the
+  script hash changed).
   **Layman:** A web-controller test cannot start its JavaScript runner inside the local test container, so it blocks pushes that have nothing to do with it.
   Kind: fix.
   Source: gate-failure-2026-12-03.
