@@ -206,7 +206,8 @@ ACT_WORKFLOWS=(
 # SKIP in the summary. 0 means no limit. The figure is a judgement.
 CHANGED_MAX="${LOCAL_CI_CHANGED_MAX:-20}"
 ACT_BIN="${ACT_BIN:-$HOME/.local/bin/act}"
-# ubuntu-latest is 24.04; this is the image act's own picker offers for it.
+# act's own picker offers this image for ubuntu-latest. GitHub's ubuntu-latest
+# is now 26.04; see GNU make below for the one gap that has failed a job.
 ACT_IMAGE="catthehacker/ubuntu:act-24.04"
 JOBS="${LOCAL_CI_JOBS:-4}"
 # act runs ACT_IMAGE with these changes, built once as a local image whose
@@ -221,6 +222,10 @@ JOBS="${LOCAL_CI_JOBS:-4}"
 #   runner image: the workflows' "Enable ccache" step installs it with no
 #   `apt-get update` first. libjson-perl too: vkd3d's configure needs it in
 #   the Windows-wine workflows, which do not install it and rely on the runner.
+#   GNU make is 4.4.1, built from source into /usr/local, as on GitHub's
+#   26.04 runner. 24.04's make 4.3 tries a directory on PATH as a command,
+#   and setup-emsdk puts emsdk's folder, holding a node/ directory, first:
+#   every recipe running node failed with "node: Permission denied" (RETR-0086).
 #   dpkg never unpacks samba-tool, so local_ad_dc_test.sh takes its own "skip: no
 #   samba AD DC". Samba gives domain files IDs from 3000000 and a rootless
 #   container maps 65536 (/etc/subuid), so the chown fails and provisioning
@@ -1047,6 +1052,7 @@ act_image() {
         'RUN echo leak:libLLVM >/etc/local-ci-lsan.supp' \
         'RUN echo race:ui_companion_driver_log_active >/etc/local-ci-tsan.supp' \
         "RUN git config --system --add safe.directory '*'" \
+        'RUN curl -fsSL -o /tmp/make.tar.gz https://ftp.gnu.org/gnu/make/make-4.4.1.tar.gz && echo "dd16fb1d67bfab79a72f5e8390735c49e3e8e70b4945a15ab1f81ddb78658fb3  /tmp/make.tar.gz" | sha256sum -c - && tar -xzf /tmp/make.tar.gz -C /tmp && cd /tmp/make-4.4.1 && ./configure -q --prefix=/usr/local --without-guile && make -j4 && make install && cd / && rm -rf /tmp/make.tar.gz /tmp/make-4.4.1' \
         'COPY nproc getconf xvfb-run /usr/local/bin/' >"$CPU_SHIM/Containerfile"
     ACT_RUN_IMAGE="localhost/local-ci-act:$(cat "$CPU_SHIM"/Containerfile "$CPU_SHIM"/nproc \
         "$CPU_SHIM"/getconf "$CPU_SHIM"/xvfb-run | sha256sum | cut -c1-12)"
