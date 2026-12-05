@@ -3333,7 +3333,7 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   Kind: perf.
   Source: user-request-2026-11-05.
 
-- 📋 [RETR-0070] **local-CI.sh act image: prune superseded image tags and cache apt downloads for rebuilds.**
+- ✅ [RETR-0070] **local-CI.sh act image: prune superseded image tags and cache apt downloads for rebuilds.**
   Each change to the act image inputs builds a new localhost/local-ci-act
   tag and leaves the old ones. On 2026-11-11 eight old tags were removed by
   hand (user approved), plus a leftover image-build container and two
@@ -3349,6 +3349,12 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   run removed six superseded tags (podman images 50.11 GB -> 37.93 GB).
   Lever (2), the apt download cache, is next: time a rebuild before and
   after.
+  2026-12-05: shipped. 6364fb08da pushed, gate all PASS. Lever (2)
+  measured and dropped: three no-cache builds of the image, the old
+  recipe 240 s, an apt download cache on /mnt 278 s empty and 353 s
+  warm (load rose to 17 during the warm run, so noisy). The time is in
+  unpacking, not downloading, and the cache recipe made the image
+  240 MB larger, so it was not committed.
   **Layman:** Stop old copies of the local test image piling up on disk, and make rebuilding it faster.
   Kind: chore.
   Source: RETR-0069 follow-up, 2026-11-11.
