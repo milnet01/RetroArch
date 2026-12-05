@@ -3343,6 +3343,12 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   one lever per change, as RETR-0069 did.
   2026-12-03 review: our own tooling, no hardware or upstream
   dependency; implementable here.
+  2026-12-05: lever (1) done as 6364fb08da on local/fixes-2026-09
+  (gated push queued): act_image calls act_image_prune after a
+  successful build, removing every other local-ci-act tag. Its first
+  run removed six superseded tags (podman images 50.11 GB -> 37.93 GB).
+  Lever (2), the apt download cache, is next: time a rebuild before and
+  after.
   **Layman:** Stop old copies of the local test image piling up on disk, and make rebuilding it faster.
   Kind: chore.
   Source: RETR-0069 follow-up, 2026-11-11.
