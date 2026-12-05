@@ -1060,7 +1060,22 @@ act_image() {
     if [ "$DO_PULL" -eq 1 ] || ! podman image exists "docker.io/$ACT_IMAGE"; then
         podman pull "docker.io/$ACT_IMAGE" || return 1
     fi
-    podman build -q -t "$ACT_RUN_IMAGE" -f "$CPU_SHIM/Containerfile" "$CPU_SHIM"
+    podman build -q -t "$ACT_RUN_IMAGE" -f "$CPU_SHIM/Containerfile" "$CPU_SHIM" \
+        || return 1
+    act_image_prune
+}
+
+# act_image_prune : remove every local-ci-act tag except ACT_RUN_IMAGE. Each
+# change to the image inputs builds a new multi-GB tag, and nothing else
+# removes the old ones. Runs only after a successful build, so a failed build
+# keeps the last good image. podman refuses an image a container still uses;
+# that one stays and is named.
+act_image_prune() {
+    local t
+    for t in $(podman images --format '{{.Repository}}:{{.Tag}}' localhost/local-ci-act); do
+        [ "$t" = "$ACT_RUN_IMAGE" ] && continue
+        podman rmi "$t" >/dev/null 2>&1 || echo "kept $t: a container still uses it"
+    done
 }
 
 # job_act <workflow>[:<job>] : the whole workflow, or one of its jobs.
