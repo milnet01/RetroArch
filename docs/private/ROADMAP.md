@@ -1,6 +1,6 @@
 <!-- ants-roadmap-format: 1 -->
 <!-- Generated from the Ants Terminal roadmap store. Edit it with roadmap_log; hand edits are discarded by the next write. -->
-<!-- ants-roadmap-id-high-water: RETR=86 RETR#S=160 -->
+<!-- ants-roadmap-id-high-water: RETR=87 RETR#S=160 -->
 
 # RetroArch Fork — Roadmap
 
@@ -1969,6 +1969,10 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   fixes are still live there (statestream decode reads the old
   cur_save_size; a raw load leaves cur_save_valid set). Open: #19992,
   #19993, #20231, #20234; issue #20208.
+  2026-12-05: opened #20251 (pr/replay-checkpoint-state, 6a280678fe;
+  RETR-0085's two fixes still live upstream). Red on master, make sweep
+  clean after. Readability lane: nothing on the PR's lines;
+  upstream-line findings filed as a new item.
   **Layman:** Many fork fixes would help the official project too; sending them upstream shrinks the gap we have to maintain.
   Kind: chore.
 
@@ -3684,6 +3688,9 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   waits on #20232 (same function).
   2026-12-03: 2d7c66550e pushed, gate all PASS. Upstream PR after #20232
   merges; installed player not yet refreshed.
+  2026-12-05: upstream reworked the loader; its skip-forward part landed
+  as ce626a9e75. The other two fixes went up as #20251. The weekly merge
+  (due 2026-12-09) must keep upstream's rework plus these two.
   **Layman:** The replay loader uses one number for two different things, which makes the next change to it easy to get wrong; plus small tidy-ups.
   Kind: review-fix.
   Source: review-readability-2026-12-03.
@@ -3714,6 +3721,17 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   **Layman:** A web-controller test cannot start its JavaScript runner inside the local test container, so it blocks pushes that have nothing to do with it.
   Kind: fix.
   Source: gate-failure-2026-12-03.
+
+- 📋 [RETR-0087] **LOW — Upstream replay loader: a test case never reaches the decoder it claims to test, and three comments are out of date.**
+  Readability lane before #20251 (2026-12-05), on upstream master's lines, not the PR's. Lane return: docs/private/reviews/2026-12-05-findings/readability-pr-replay-checkpoint-state-lane-1.md.
+  HIGH Q4 (confirmed by reading): bsv_replay_init_test lane_checkpoint, "A 16-byte state whose stored data really does decode to 4096": raw encoding with size 16 and encoded 4096 is refused by the size check, so the over-long zstd decode path it names is never run.
+  MEDIUM Q4: the exit comment "Every buffer here is cur_save or a scratch buffer" misses bytes lent by the stream; the in-place-decompression TODO predates lent buffers.
+  MEDIUM Q5: UPDATE skips a raw checkpoint but decodes a statestream one, with no comment (the fork had one; upstream's rework dropped it).
+  LOW: dead stores (encoded_data/compressed_data = NULL, size = encoded_size); a repeated stream swap in the test.
+  HIGH Q1 (cur_save_size set before malloc; the writer's comment says the loader records it after) is what open #20234 fixes.
+  **Layman:** One replay test checks less than its comment says, and a few comments in the replay loader are out of date.
+  Kind: review-fix.
+  Source: review-readability-2026-12-05.
 
 ### 📝 Cold-eyes 2026-07-04
 
