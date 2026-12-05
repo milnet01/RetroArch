@@ -1961,6 +1961,14 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   2026-12-03: opened #20237 (RETR-S0151). Checked #19992, #19993, #20229,
   #20231, #20232, #20234 and issue #20208: all open, no comments or
   reviews. #19992/#19993 still show the red runner checks noted 2026-11-05.
+  2026-12-05: #20237 merged (a788205e3c). #20229 and #20232 closed after
+  the maintainer landed them by hand under our authorship (0d82b50e37 +
+  follow-up ae159fe0ae; c31d95df46 + follow-up ce626a9e75). Website
+  session told. Upstream also reworked bsv_movie_load_checkpoint the
+  same day; RETR-0085's skip-forward fix is now upstream, but two of its
+  fixes are still live there (statestream decode reads the old
+  cur_save_size; a raw load leaves cur_save_valid set). Open: #19992,
+  #19993, #20231, #20234; issue #20208.
   **Layman:** Many fork fixes would help the official project too; sending them upstream shrinks the gap we have to maintain.
   Kind: chore.
 
