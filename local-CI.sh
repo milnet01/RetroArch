@@ -1126,8 +1126,15 @@ act_image_prune() {
 # NOHASHDIR: each run's checkout is under a new LOGDIR, and without them its
 # path is part of every hash. :z labels the folder for containers; SELinux
 # otherwise refuses every write ("failed to write to /root/.ccache/ccache.conf").
+# -v cpu-online:/sys/devices/system/cpu/online: glibc's
+# sysconf(_SC_NPROCESSORS_ONLN), and so Python's os.cpu_count(), reads the CPU
+# count from that file, which the nproc and getconf shims do not reach.
+# tools/stack_budget.py (upstream's) sizes its compiler pool by it, so every
+# core compiled at once (RETR-0089). The file names the shims' count. The
+# image's Python is 3.12, which ignores PYTHON_CPU_COUNT; podman here cannot
+# set --cpuset-cpus (no cpuset controller for a rootless container).
 job_act() {
-    local wf="${1%%:*}" out rc key port
+    local wf="${1%%:*}" out rc key port online cpus
     local -a only=() runner=()
     [ "$wf" != "$1" ] && only=(-j "${1#*:}")
     act_setup || return 1
@@ -1139,6 +1146,9 @@ job_act() {
         runner+=(--matrix "$key:ubuntu-latest")
     done
     out="$LOGDIR/$1.act.out"
+    cpus="${ACT_NPROC:-$JOBS}"
+    online="$LOGDIR/cpu-online-$cpus"
+    printf '0-%d\n' "$((cpus - 1))" >"$online"
     ( cd "$ACT_SRC" && DOCKER_HOST="unix://$ACT_SOCK" "$ACT_BIN" \
         -W ".github/workflows/$wf" -P "ubuntu-latest=$ACT_RUN_IMAGE" \
         -P "ubuntu-24.04=$ACT_RUN_IMAGE" --network podman --action-offline-mode \
@@ -1149,7 +1159,7 @@ job_act() {
         --env CCACHE_MAXSIZE=8G --env CCACHE_BASEDIR="$ACT_SRC" --env CCACHE_NOHASHDIR=1 \
         ${ACT_NPROC:+--env LOCAL_CI_NPROC="$ACT_NPROC"} \
         --pull=false --rm --container-daemon-socket - --concurrent-jobs 1 \
-        --container-options "--security-opt seccomp=unconfined --pids-limit 4096 --init --cap-add NET_RAW --cap-add NET_ADMIN -v $CI_ACT_CCACHE:/root/.ccache:z" \
+        --container-options "--security-opt seccomp=unconfined --pids-limit 4096 --init --cap-add NET_RAW --cap-add NET_ADMIN -v $CI_ACT_CCACHE:/root/.ccache:z -v $online:/sys/devices/system/cpu/online:ro,z" \
         "${runner[@]}" "${only[@]}" ) 2>&1 | tee "$out"
     rc=${PIPESTATUS[0]}
     if [ "$rc" -eq 0 ] && ! grep -q 'Job succeeded' "$out"; then
