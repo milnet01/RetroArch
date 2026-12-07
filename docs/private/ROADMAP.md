@@ -1,6 +1,6 @@
 <!-- ants-roadmap-format: 1 -->
 <!-- Generated from the Ants Terminal roadmap store. Edit it with roadmap_log; hand edits are discarded by the next write. -->
-<!-- ants-roadmap-id-high-water: RETR=89 RETR#S=160 -->
+<!-- ants-roadmap-id-high-water: RETR=90 RETR#S=160 -->
 
 # RetroArch Fork — Roadmap
 
@@ -3733,23 +3733,41 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   Kind: review-fix.
   Source: review-readability-2026-12-05.
 
-- 📋 [RETR-0088] **MEDIUM — Trophy marker (RETR-0080) review: 9 medium and 7 low findings, none high.**
+- ✅ [RETR-0088] **MEDIUM — Trophy marker (RETR-0080) review: 9 medium and 7 low findings, none high.**
   Scoped review-code, 3 lanes, on ra-fixes 6364fb08da. Lane files kept until closed: /mnt/Emulators/.claude/Scratchpad/RetroArch/reviews/review-code-2026-12-07/ (message-1.md has every row; not committed: public fork).
   MEDIUM: archive_path and hash_entry file[] NUL write past the buffer on a path over PATH_MAX_LENGTH; scan runs on image/music/video history lists and sends the token; a running scan ignores the setting, cheevos or login being switched off (INV-5); .m3u hashed with the stale CISO/RVZ reader after such a load, empty record cached (INV-1); non-UTF-8 path makes the entries cache unloadable (legacy playlists); PATH_MAX_LENGTH stack buffers in marker_scan; solid-7z memory under the 64 MiB cap (unverified).
   LOW: console id 128+ saved but rejected on load; OOM caches an incomplete record; same-named playlists share an entries file; rc_hash global reader race against rcheevos_load; running scan ignores another's bad_token/fail_time; try_lock in the callback can leave RGUI results untaken; markers drawn after the token is rejected.
   Decided 2026-12-07: INV-5 binds a running scan; media history lists are excluded (spec §4.6 to say so).
+  2026-12-07: fixed in 7ec2c5edf2 (local/fixes-2026-09, pushed, gate
+  PASS; spec 33fb723414 and 0c37491ff1): M1, M2, M3, M6, M7, M8 and
+  L1-L7, each red first under ASan+UBSan except L6 (no contention in the
+  harness) and L4 (scratch TSan program). M4 queued as RETR-0090 (needs
+  a libretro-common API). M5 dismissed: rc_hash_initialize_iterator runs
+  no extension handler; rc_hash_iterate reads the .m3u after the scan
+  sets its own readers (hash.c), locked by hash_test.
   **Layman:** The new trophy marker has a few edge-case bugs: very long paths, scanning photo/music/video lists, and not stopping at once when switched off.
   Kind: review-fix.
   Source: review-code-2026-12-07.
 
-- 📋 [RETR-0089] **LOW — Gate runs tools/stack_budget.py with one compiler per core.**
+- ✅ [RETR-0089] **LOW — Gate runs tools/stack_budget.py with one compiler per core.**
   Linux-libretro-common-tests.yml runs tools/stack_budget.py under local-CI's act; its ThreadPoolExecutor takes max_workers=os.cpu_count(), which the nproc shim does not reach, so every core compiles at once. Breaks coding.md § 6 "Share the machine" (cap 4). The script is upstream-owned, as are settings_migrate_group.py, mingw-audit-build.sh and thread_read_audit_configs.sh (make -j nproc / cpu_count), which we do not run. Options: cap from local-CI (cpuset on the act container) or an upstream PR honouring an env cap.
   2026-12-07: PYTHON_CPU_COUNT / -X cpu_count (claude-config's tip)
   needs Python 3.13+; the gate image (ubuntu-24.04 act image) has
   3.12.3, so it is ignored there.
+  2026-12-07: fixed in 40531d40f2 (pushed): job_act bind-mounts a file
+  naming 0-(JOBS-1) over /sys/devices/system/cpu/online. podman in the
+  act image: os.cpu_count() 12 before, 4 after.
+  act:Linux-libretro-common-tests.yml PASS with the mount; the count
+  inside that run was not logged.
   **Layman:** One of upstream's check scripts uses every processor core during our test gate; it should use at most four.
   Kind: chore.
   Source: claude-config-share-the-machine-2026-12-07.
+
+- 📋 [RETR-0090] **LOW — Trophy marker: hashing a 7z member is not memory-bounded where r7z cannot stream its coder chain.**
+  From RETR-0088 M4, verified 2026-12-07: the 64 MiB cap bounds the hash input, but a solid 7z member whose chain r7z cannot stream is decoded whole first. Not fixed in the RETR-0088 batch: the fix needs a libretro-common API (folder unpacked size, or a decode cap), and libretro-common is vendored, so it goes upstream first. Ledger: /mnt/Emulators/.claude/Scratchpad/RetroArch/close-findings-2026-12-07-3TUP/close-findings-ledger.json.
+  **Layman:** A very large compressed 7z game file could use a lot of memory while the trophy marker checks it.
+  Kind: review-fix.
+  Source: review-code-2026-12-07 (RETR-0088 M4).
 
 ### 📝 Cold-eyes 2026-07-04
 
