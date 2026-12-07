@@ -3722,7 +3722,7 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   Kind: fix.
   Source: gate-failure-2026-12-03.
 
-- 📋 [RETR-0087] **LOW — Upstream replay loader: a test case never reaches the decoder it claims to test, and three comments are out of date.**
+- 🚧 [RETR-0087] **LOW — Upstream replay loader: a test case never reaches the decoder it claims to test, and three comments are out of date.**
   Readability lane before #20251 (2026-12-05), on upstream master's lines, not the PR's. Lane return: docs/private/reviews/2026-12-05-findings/readability-pr-replay-checkpoint-state-lane-1.md.
   HIGH Q4 (confirmed by reading): bsv_replay_init_test lane_checkpoint, "A 16-byte state whose stored data really does decode to 4096": raw encoding with size 16 and encoded 4096 is refused by the size check, so the over-long zstd decode path it names is never run.
   MEDIUM Q4: the exit comment "Every buffer here is cur_save or a scratch buffer" misses bytes lent by the stream; the in-place-decompression TODO predates lent buffers.
@@ -3730,6 +3730,21 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   LOW: dead stores (encoded_data/compressed_data = NULL, size = encoded_size); a repeated stream swap in the test.
   HIGH Q1 (cur_save_size set before malloc; the writer's comment says the loader records it after) is what open #20234 fixes.
   **Layman:** One replay test checks less than its comment says, and a few comments in the replay loader are out of date.
+  2026-12-07: fixed on pr/replay-loader-comments (ra-pr, 6636998b7a,
+  not pushed; merges clean with #20251). The zstd case now declares
+  16/16 and reaches the decoder: with the decoder's bound raised to 4096
+  by hand, ASan reports the overflow in it, and the old case passed.
+  Comments: exit (lent bytes), TODO dropped, UPDATE skip, lent branch;
+  cur_save_valid field comment; dead store dropped. ASan+UBSan with and
+  without STATESTREAM, bounds test, copies identical, 0 warnings.
+  review-readability (1 lane): 2 of 5 fixed (lent comment, field
+  comment). Kept out: the two-chain restructure (rewrites upstream
+  code), need?need:1 comment (three sites). The "in place" comment
+  reword conflicts with #20251's lines: do it after #20251 merges.
+  Leads: exit clears cur_save_valid on failures before cur_save is
+  touched; decode failures log no RARCH_ERR. Lent load keeping
+  cur_save_valid checked: correct (cur_save untouched).
+  Next: open the upstream PR once the user approves.
   Kind: review-fix.
   Source: review-readability-2026-12-05.
 
