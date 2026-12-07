@@ -3744,6 +3744,9 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
 
 - 📋 [RETR-0089] **LOW — Gate runs tools/stack_budget.py with one compiler per core.**
   Linux-libretro-common-tests.yml runs tools/stack_budget.py under local-CI's act; its ThreadPoolExecutor takes max_workers=os.cpu_count(), which the nproc shim does not reach, so every core compiles at once. Breaks coding.md § 6 "Share the machine" (cap 4). The script is upstream-owned, as are settings_migrate_group.py, mingw-audit-build.sh and thread_read_audit_configs.sh (make -j nproc / cpu_count), which we do not run. Options: cap from local-CI (cpuset on the act container) or an upstream PR honouring an env cap.
+  2026-12-07: PYTHON_CPU_COUNT / -X cpu_count (claude-config's tip)
+  needs Python 3.13+; the gate image (ubuntu-24.04 act image) has
+  3.12.3, so it is ignored there.
   **Layman:** One of upstream's check scripts uses every processor core during our test gate; it should use at most four.
   Kind: chore.
   Source: claude-config-share-the-machine-2026-12-07.
