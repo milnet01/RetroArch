@@ -1973,6 +1973,9 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   RETR-0085's two fixes still live upstream). Red on master, make sweep
   clean after. Readability lane: nothing on the PR's lines;
   upstream-line findings filed as a new item.
+  2026-12-07: opened #20265, RETR-0087's test and comment fixes in
+  bsv_movie_load_checkpoint (pr/replay-loader-comments; merges clean
+  with #20251).
   **Layman:** Many fork fixes would help the official project too; sending them upstream shrinks the gap we have to maintain.
   Kind: chore.
 
@@ -3745,6 +3748,8 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   touched; decode failures log no RARCH_ERR. Lent load keeping
   cur_save_valid checked: correct (cur_save untouched).
   Next: open the upstream PR once the user approves.
+  2026-12-07: opened upstream as #20265 (pr/replay-loader-comments,
+  6636998b7a, user-approved).
   Kind: review-fix.
   Source: review-readability-2026-12-05.
 
