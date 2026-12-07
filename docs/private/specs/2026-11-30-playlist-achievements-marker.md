@@ -369,7 +369,7 @@ paths.
 
 | Rule | What catches a breach |
 |------|----------------------|
-| INV-1 | `samples/cheevos/playlist_marker/hash_test.c` (Mega Drive zip only; other consoles' rules are not exercised) |
+| INV-1 | `samples/cheevos/playlist_marker/hash_test.c` (Mega Drive zip and `.m3u` only; other consoles' rules are not exercised) |
 | INV-2 | `samples/cheevos/playlist_marker/marked_set_test.c` |
 | INV-3 | the §5 grep, run by hand |
 | INV-4 | headless run, by hand |
