@@ -1,6 +1,6 @@
 <!-- ants-roadmap-format: 1 -->
 <!-- Generated from the Ants Terminal roadmap store. Edit it with roadmap_log; hand edits are discarded by the next write. -->
-<!-- ants-roadmap-id-high-water: RETR=87 RETR#S=160 -->
+<!-- ants-roadmap-id-high-water: RETR=89 RETR#S=160 -->
 
 # RetroArch Fork — Roadmap
 
@@ -3732,6 +3732,21 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   **Layman:** One replay test checks less than its comment says, and a few comments in the replay loader are out of date.
   Kind: review-fix.
   Source: review-readability-2026-12-05.
+
+- 📋 [RETR-0088] **MEDIUM — Trophy marker (RETR-0080) review: 9 medium and 7 low findings, none high.**
+  Scoped review-code, 3 lanes, on ra-fixes 6364fb08da. Lane files kept until closed: /mnt/Emulators/.claude/Scratchpad/RetroArch/reviews/review-code-2026-12-07/ (message-1.md has every row; not committed: public fork).
+  MEDIUM: archive_path and hash_entry file[] NUL write past the buffer on a path over PATH_MAX_LENGTH; scan runs on image/music/video history lists and sends the token; a running scan ignores the setting, cheevos or login being switched off (INV-5); .m3u hashed with the stale CISO/RVZ reader after such a load, empty record cached (INV-1); non-UTF-8 path makes the entries cache unloadable (legacy playlists); PATH_MAX_LENGTH stack buffers in marker_scan; solid-7z memory under the 64 MiB cap (unverified).
+  LOW: console id 128+ saved but rejected on load; OOM caches an incomplete record; same-named playlists share an entries file; rc_hash global reader race against rcheevos_load; running scan ignores another's bad_token/fail_time; try_lock in the callback can leave RGUI results untaken; markers drawn after the token is rejected.
+  Decided 2026-12-07: INV-5 binds a running scan; media history lists are excluded (spec §4.6 to say so).
+  **Layman:** The new trophy marker has a few edge-case bugs: very long paths, scanning photo/music/video lists, and not stopping at once when switched off.
+  Kind: review-fix.
+  Source: review-code-2026-12-07.
+
+- 📋 [RETR-0089] **LOW — Gate runs tools/stack_budget.py with one compiler per core.**
+  Linux-libretro-common-tests.yml runs tools/stack_budget.py under local-CI's act; its ThreadPoolExecutor takes max_workers=os.cpu_count(), which the nproc shim does not reach, so every core compiles at once. Breaks coding.md § 6 "Share the machine" (cap 4). The script is upstream-owned, as are settings_migrate_group.py, mingw-audit-build.sh and thread_read_audit_configs.sh (make -j nproc / cpu_count), which we do not run. Options: cap from local-CI (cpuset on the act container) or an upstream PR honouring an env cap.
+  **Layman:** One of upstream's check scripts uses every processor core during our test gate; it should use at most four.
+  Kind: chore.
+  Source: claude-config-share-the-machine-2026-12-07.
 
 ### 📝 Cold-eyes 2026-07-04
 
