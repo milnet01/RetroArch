@@ -1,6 +1,6 @@
 <!-- ants-roadmap-format: 1 -->
 <!-- Generated from the Ants Terminal roadmap store. Edit it with roadmap_log; hand edits are discarded by the next write. -->
-<!-- ants-roadmap-id-high-water: RETR=90 RETR#S=160 -->
+<!-- ants-roadmap-id-high-water: RETR=91 RETR#S=160 -->
 
 # RetroArch Fork — Roadmap
 
@@ -245,13 +245,35 @@ Tool gaps: clang-tidy + clazy not run (no `compile_commands.json` — install `b
   **Layman:** A small unsafe step in borrowed JSON-reading code; it has to be fixed in the original project, not here.
   Kind: audit-fix.
 
-- 📋 [RETR-0072] **pipeline_clocked_test fails the TSan gate intermittently under host load; failing lane not yet named.**
+- 🚧 [RETR-0072] **pipeline_clocked_test fails the TSan gate intermittently under host load; failing lane not yet named.**
   The push of ff002ee15a (2026-11-15, load ~10) failed only on Linux-tsan-samples: pipeline_clocked_test exited 1. The stall case is not the cause: its log tail shows six host stalls, then "ok: the pipe primed again after the stall", and an all-stall run is already inconclusive, not a failure. The failing FAIL: line came earlier and was cut off, because tools/tsan-samples.sh prints only the last 8 lines of a non-TSan failure. A rerun under TSan at the same load passed (rc=0), so the failure is intermittent; the paced or ff-exit lanes are the candidates.
   tools/tsan-samples.sh exists upstream, so it stays unchanged. Next: on the next failure, rerun the test from the gate's kept log directory, or run it under TSan in a loop and grep "FAIL:", to name the lane.
   Meanwhile the push job waits until the 1- and 5-minute load are both under 5.
   2026-12-04: again on the push of c945810eb2, at load ~20:
   pipeline_clocked_test showed seven host stalls, then "inconclusive",
   and the suite reported FAIL. The rerun alone passed.
+  2026-12-07: lane named. Pinned to CPUs 2-3 with two busy loops, six
+  full TSan runs all failed in ff_exit (threaded frame limiter, fast-
+  forward and pause; 15-36 publishes over 1 ms, longest 4-14 ms); once
+  also sync_off shallow (filed separately). The consumer, slowed by TSan
+  and short of CPU, fell behind; the core's publish waited on it.
+  A wake-lateness canary did not see it (a sleeper is scheduled first).
+  Fix c2d130f8f0 (pr/pipeline-clocked-ff-exit-host, upstream file),
+  carried to local/fixes-2026-09 as 4fa141e9a5: each measured publish
+  has the core's and consumer's schedstat run-queue wait taken off.
+  Loaded: 0 frames held in every lane. audio_driver_fastforward_end()
+  made a no-op: the three fast-forward lanes still fail (up to 157 ms),
+  quiet and loaded. Next: readability review, upstream PR on approval.
+  2026-12-07, later: final commits a0c1704f4c (upstream branch
+  pr/pipeline-clocked-ff-exit-host, replaces c2d130f8f0) and aa1a118019
+  (local/fixes-2026-09, replaces 4fa141e9a5; gated push started).
+  review-readability (1 lane): fixed the wait window (read right after
+  t1, not after pipeline_signal), a silent setup failure in
+  ff_exit_once (now prints and counts), and thread_id's comment. Left:
+  four older upstream findings (teardown copies, schedule-reset comment,
+  literal phase lengths, paced_settings_run name). Proof rerun: loaded
+  0 held; no-op fastforward_end fails all three fast-forward lanes.
+  Next: upstream PR on the user's approval.
   **Layman:** An audio timing test fails the push check when the computer is busy, even though nothing is wrong with the code.
   Kind: test.
   Source: gate-failure-2026-11-15.
@@ -406,6 +428,18 @@ Tool gaps: clang-tidy + clazy not run (no `compile_commands.json` — install `b
   **Layman:** The pre-push checks stop running Windows programs under Wine on the desktop, which slows it; they run on the Windows 10 box instead.
   Kind: perf.
   Source: user-request-2026-11-23.
+
+- 📋 [RETR-0091] **pipeline_clocked_test's sync_off shallow lane can fail under host load.**
+  Seen once in six full TSan runs of pipeline_clocked_test pinned to
+  two CPUs with two busy loops (2026-12-07, RETR-0072's loop): at 32 ms
+  shallow, three runs each had short pulls and schedule slips, giving
+  "FAIL: shallow did not keep the display schedule in every run" and
+  "FAIL: the shallow pipe let a late frame through in every run".
+  Likely the same host CPU shortage as RETR-0072; check whether the
+  schedstat allowance from c2d130f8f0 applies to this lane.
+  **Layman:** Another part of the same audio timing test can fail when the computer is busy.
+  Kind: test.
+  Source: retr0072-loop-2026-12-07.
 
 ### Spec-needed
 
