@@ -19,6 +19,7 @@
 
 #include <array/rhmap.h>
 #include <compat/strl.h>
+#include <encodings/crc32.h>
 #include <file/file_path.h>
 #include <formats/rjson.h>
 #include <lists/string_list.h>
@@ -157,6 +158,31 @@ uint32_t rcheevos_playlist_console_for_system(const char *system)
 /* Fingerprinting                                                      */
 /* ------------------------------------------------------------------ */
 
+static void rcheevos_pl_lock(void);
+static void rcheevos_pl_unlock(void);
+
+/* rc_hash_initialize_iterator copies rc_hash's global readers, which
+ * rcheevos_load() rewrites on the main thread while a scan may run, so
+ * both sides hold the lock. The copy is replaced by the iterator's own
+ * readers before any read. */
+void rcheevos_playlist_hash_globals_lock(void)
+{
+   rcheevos_pl_lock();
+}
+
+void rcheevos_playlist_hash_globals_unlock(void)
+{
+   rcheevos_pl_unlock();
+}
+
+static void rcheevos_pl_iterator_init(rc_hash_iterator_t *iterator,
+      const char *path, const uint8_t *buffer, size_t size)
+{
+   rcheevos_pl_lock();
+   rc_hash_initialize_iterator(iterator, path, buffer, size);
+   rcheevos_pl_unlock();
+}
+
 typedef struct
 {
    rcheevos_pl_hash_t *list;
@@ -164,21 +190,22 @@ typedef struct
    unsigned            capacity;
 } rcheevos_pl_hashes_t;
 
-static void rcheevos_pl_hashes_add(rcheevos_pl_hashes_t *acc,
+/* False out of memory; a pair already held is not added again */
+static bool rcheevos_pl_hashes_add(rcheevos_pl_hashes_t *acc,
       uint32_t console_id, const char *hash)
 {
    unsigned i;
    for (i = 0; i < acc->count; i++)
       if (     acc->list[i].console_id == console_id
             && string_is_equal(acc->list[i].hash, hash))
-         return;
+         return true;
    if (acc->count == acc->capacity)
    {
       unsigned capacity        = acc->capacity ? acc->capacity * 2 : 4;
       rcheevos_pl_hash_t *list = (rcheevos_pl_hash_t*)realloc(acc->list,
             capacity * sizeof(*list));
       if (!list)
-         return;
+         return false;
       acc->list     = list;
       acc->capacity = capacity;
    }
@@ -186,14 +213,16 @@ static void rcheevos_pl_hashes_add(rcheevos_pl_hashes_t *acc,
    strlcpy(acc->list[acc->count].hash, hash,
          sizeof(acc->list[acc->count].hash));
    acc->count++;
+   return true;
 }
 
 /* Hashes what the iterator holds as rc_client_begin_identify_and_load_game
  * does: for forced_console (a disc format whose header names its
  * console, which the load passes on), that console alone; otherwise
  * each candidate console of the file's extension in turn. Keeps the
- * pairs of console_id, or of every console when it is unknown. */
-static void rcheevos_pl_hash_iterator(rc_hash_iterator_t *iterator,
+ * pairs of console_id, or of every console when it is unknown. False
+ * when a hash could not be kept (out of memory). */
+static bool rcheevos_pl_hash_iterator(rc_hash_iterator_t *iterator,
       uint32_t console_id, uint32_t forced_console,
       rcheevos_pl_hashes_t *acc)
 {
@@ -204,8 +233,8 @@ static void rcheevos_pl_hash_iterator(rc_hash_iterator_t *iterator,
       if (     (console_id == RC_CONSOLE_UNKNOWN
                || console_id == forced_console)
             && rc_hash_generate(hash, forced_console, iterator))
-         rcheevos_pl_hashes_add(acc, forced_console, hash);
-      return;
+         return rcheevos_pl_hashes_add(acc, forced_console, hash);
+      return true;
    }
 
    while (rc_hash_iterate(hash, iterator))
@@ -214,19 +243,22 @@ static void rcheevos_pl_hash_iterator(rc_hash_iterator_t *iterator,
       uint32_t hashed_for = iterator->consoles[iterator->index - 1];
       if (console_id == RC_CONSOLE_UNKNOWN || console_id == hashed_for)
       {
-         rcheevos_pl_hashes_add(acc, hashed_for, hash);
+         if (!rcheevos_pl_hashes_add(acc, hashed_for, hash))
+            return false;
          if (console_id != RC_CONSOLE_UNKNOWN)
             break;
       }
    }
+   return true;
 }
 
 #ifdef HAVE_COMPRESSION
 /* The archive member a game load reads: the named one of a
  * "path#member" entry; else, as content_file_get_path() picks it, the
  * alphabetically first member the core's extensions allow. Hashed as a
- * buffer, with the member's name as the iterator's path. */
-static void rcheevos_pl_hash_archive_member(const char *path,
+ * buffer, with the member's name as the iterator's path. False out of
+ * memory; an archive or member that cannot be read adds no hash. */
+static bool rcheevos_pl_hash_archive_member(const char *path,
       uint32_t console_id, const char *core_exts, rcheevos_pl_hashes_t *acc)
 {
    rc_hash_iterator_t iterator;
@@ -235,6 +267,7 @@ static void rcheevos_pl_hash_archive_member(const char *path,
    void *buffer             = NULL;
    char *full_path          = NULL;
    struct string_list *list = NULL;
+   bool ok                  = true;
    const char *member;
 
    if (path_contains_compressed_file(path))
@@ -243,11 +276,11 @@ static void rcheevos_pl_hash_archive_member(const char *path,
    {
       size_t _len;
       if (!(list = file_archive_get_file_list(path, core_exts)))
-         return;
+         return true;
       if (list->size == 0)
       {
          string_list_free(list);
-         return;
+         return true;
       }
       if (list->size > 1)
          dir_list_sort(list, true);
@@ -257,7 +290,7 @@ static void rcheevos_pl_hash_archive_member(const char *path,
       string_list_free(list);
    }
    if (!full_path)
-      return;
+      return false;
 
    file_archive_get_file_crc32_and_size(full_path, &member_size);
    if (     member_size > 0
@@ -267,15 +300,16 @@ static void rcheevos_pl_hash_archive_member(const char *path,
          && length > 0)
    {
       member = path_get_archive_delim(full_path) + 1;
-      rc_hash_initialize_iterator(&iterator, member,
+      rcheevos_pl_iterator_init(&iterator, member,
             (const uint8_t*)buffer, (size_t)length);
       rcheevos_hash_set_callbacks(&iterator.callbacks, NULL);
-      rcheevos_pl_hash_iterator(&iterator, console_id, RC_CONSOLE_UNKNOWN,
-            acc);
+      ok = rcheevos_pl_hash_iterator(&iterator, console_id,
+            RC_CONSOLE_UNKNOWN, acc);
       rc_hash_destroy_iterator(&iterator);
    }
    free(buffer);
    free(full_path);
+   return ok;
 }
 #endif
 
@@ -284,8 +318,9 @@ bool rcheevos_playlist_hash_content(const char *path, uint32_t console_id,
 {
    rc_hash_iterator_t iterator;
    rcheevos_pl_hashes_t acc;
-   char archive_path[PATH_MAX_LENGTH];
+   char *archive_path;
    const char *delim;
+   bool ok = true;
 
    *out   = NULL;
    *count = 0;
@@ -294,37 +329,51 @@ bool rcheevos_playlist_hash_content(const char *path, uint32_t console_id,
       return false;
 
    /* A "path#member" entry is read from its archive */
-   strlcpy(archive_path, path, sizeof(archive_path));
+   if (!(archive_path = strdup(path)))
+      return false;
    if ((delim = path_get_archive_delim(path)))
       archive_path[delim - path] = '\0';
    if (!path_is_valid(archive_path))
+   {
+      free(archive_path);
       return false;
+   }
 
    /* rcheevos hashes an arcade game by its file name; no file is read */
    if (console_id == RC_CONSOLE_ARCADE)
    {
       char hash[33];
-      rc_hash_initialize_iterator(&iterator, archive_path, NULL, 0);
+      rcheevos_pl_iterator_init(&iterator, archive_path, NULL, 0);
       if (rc_hash_generate(hash, RC_CONSOLE_ARCADE, &iterator))
-         rcheevos_pl_hashes_add(&acc, RC_CONSOLE_ARCADE, hash);
+         ok = rcheevos_pl_hashes_add(&acc, RC_CONSOLE_ARCADE, hash);
       rc_hash_destroy_iterator(&iterator);
    }
    else
    {
       uint32_t forced_console;
-      rc_hash_initialize_iterator(&iterator, archive_path, NULL, 0);
+      rcheevos_pl_iterator_init(&iterator, archive_path, NULL, 0);
       forced_console = rcheevos_hash_set_callbacks(&iterator.callbacks,
             archive_path);
-      rcheevos_pl_hash_iterator(&iterator, console_id, forced_console, &acc);
+      ok = rcheevos_pl_hash_iterator(&iterator, console_id, forced_console,
+            &acc);
       rc_hash_destroy_iterator(&iterator);
 #ifdef HAVE_COMPRESSION
       /* RetroArch extracts an archive's member for the core, and the
        * load hashes the member */
-      if (delim || path_is_compressed_file(path))
-         rcheevos_pl_hash_archive_member(path, console_id, core_exts, &acc);
+      if (ok && (delim || path_is_compressed_file(path)))
+         ok = rcheevos_pl_hash_archive_member(path, console_id, core_exts,
+               &acc);
 #endif
    }
+   free(archive_path);
 
+   /* A hash lost to out of memory leaves no record, so the next scan
+    * tries the entry again */
+   if (!ok)
+   {
+      free(acc.list);
+      return false;
+   }
    *out   = acc.list;
    *count = acc.count;
    return true;
@@ -580,7 +629,11 @@ static rjson_t *rcheevos_pl_json_open(const char *file, void **buffer)
    {
       free(*buffer);
       *buffer = NULL;
+      return NULL;
    }
+   /* A path's bytes come back as they were written: a legacy playlist
+    * can name a file in Latin-1, which is not UTF-8 */
+   rjson_set_options(json, RJSON_OPTION_IGNORE_INVALID_ENCODING);
    return json;
 }
 
@@ -685,14 +738,15 @@ static bool rcheevos_pl_write(const char *file, rjsonwriter_t *writer)
    int _len;
    bool ok      = false;
    char *buffer = rjsonwriter_get_memory_buffer(writer, &_len);
-   char dir[PATH_MAX_LENGTH];
+   char *dir    = strdup(file);
 
-   if (buffer && _len > 0)
+   if (buffer && _len > 0 && dir)
    {
-      fill_pathname_basedir(dir, file, sizeof(dir));
+      path_basedir(dir);
       if (path_is_directory(dir) || path_mkdir(dir))
          ok = filestream_write_file_atomic(file, buffer, _len);
    }
+   free(dir);
    rjsonwriter_free(writer);
    return ok;
 }
@@ -832,9 +886,9 @@ static bool rcheevos_pl_record_read(rjson_t *json, const char *path,
                goto error;
             value = rjson_get_string(json, &_len);
             if (     !rcheevos_pl_hash_parse(value, _len, hash)
-                  || rjson_next(json) != RJSON_ARRAY_END)
+                  || rjson_next(json) != RJSON_ARRAY_END
+                  || !rcheevos_pl_hashes_add(&acc, (uint32_t)console_id, hash))
                goto error;
-            rcheevos_pl_hashes_add(&acc, (uint32_t)console_id, hash);
          }
          have_hashes = true;
       }
@@ -933,7 +987,7 @@ bool rcheevos_playlist_records_save(const char *file,
          PL_MARKER_VERSION);
    for (i = 0; i < records->count; i++)
    {
-      unsigned j;
+      unsigned j, written = 0;
       const rcheevos_pl_record_t *record = &records->list[i];
       if (i)
          rjsonwriter_raw(writer, ",\n", 2);
@@ -942,7 +996,12 @@ bool rcheevos_playlist_records_save(const char *file,
             (long long)record->size, (long long)record->mtime);
       for (j = 0; j < record->count; j++)
       {
-         if (j)
+         /* The reader refuses the whole file over one such id; it could
+          * never be marked anyway (rcheevos_pl_set_state) */
+         if (     record->hashes[j].console_id == 0
+               || record->hashes[j].console_id >= PL_MARKER_MAX_CONSOLE)
+            continue;
+         if (written++)
             rjsonwriter_raw(writer, ",", 1);
          rjsonwriter_rawf(writer, "[%u,",
                (unsigned)record->hashes[j].console_id);
@@ -968,7 +1027,9 @@ typedef struct
 /* The task appends results under the lock and raises has_results; the
  * draw path moves them into its lookup only when it gets the lock at
  * once, so it never waits on the task. fail_time and bad_token are
- * read and written under the lock by the task and by scan requests. */
+ * read and written under the lock by the tasks and by scan requests;
+ * the main thread takes its copy of bad_token, bad_token_seen, with
+ * the results. */
 static struct
 {
 #ifdef HAVE_THREADS
@@ -979,8 +1040,11 @@ static struct
    uint8_t              *lookup; /* RHMAP path -> 1 marked, 2 not; main thread only */
    size_t                results_count;
    size_t                results_capacity;
+   unsigned              scans_running;       /* main thread only */
    retro_atomic_int_t    has_results;
    char                  bad_token[256];
+   char                  bad_token_seen[256]; /* main thread only */
+   char                  scan_token[256];     /* the running scans'; main thread only */
 } rcheevos_pl_shared;
 
 static void rcheevos_pl_lock(void)
@@ -1006,13 +1070,27 @@ static bool rcheevos_pl_marker_active(const settings_t *settings)
       && settings->arrays.cheevos_token[0];
 }
 
-/* Moves published results into the lookup, unless the task holds the
- * lock right now */
-static void rcheevos_pl_take_results(void)
+/* Main thread: §4.1 holds and the server has not refused the token as
+ * far as the last results taken say (§4.2) */
+static bool rcheevos_pl_marker_on(const settings_t *settings)
+{
+   return rcheevos_pl_marker_active(settings)
+      && !(    rcheevos_pl_shared.bad_token_seen[0]
+            && string_is_equal(rcheevos_pl_shared.bad_token_seen,
+               settings->arrays.cheevos_token));
+}
+
+/* Moves published results into the lookup. Unless wait is set, only
+ * when the lock is free right now, so drawing never waits on a task. */
+static void rcheevos_pl_take_results(bool wait)
 {
    size_t i;
 #ifdef HAVE_THREADS
-   if (!rcheevos_pl_shared.lock || !slock_try_lock(rcheevos_pl_shared.lock))
+   if (!rcheevos_pl_shared.lock)
+      return;
+   if (wait)
+      slock_lock(rcheevos_pl_shared.lock);
+   else if (!slock_try_lock(rcheevos_pl_shared.lock))
       return;
 #endif
    for (i = 0; i < rcheevos_pl_shared.results_count; i++)
@@ -1023,19 +1101,23 @@ static void rcheevos_pl_take_results(void)
       free(result->path);
    }
    rcheevos_pl_shared.results_count = 0;
+   strlcpy(rcheevos_pl_shared.bad_token_seen, rcheevos_pl_shared.bad_token,
+         sizeof(rcheevos_pl_shared.bad_token_seen));
    retro_atomic_store_release_int(&rcheevos_pl_shared.has_results, 0);
    rcheevos_pl_unlock();
 }
 
 bool rcheevos_playlist_entry_has_achievements(const char *content_path)
 {
+   const settings_t *settings = config_get_ptr();
    if (     !content_path
          || !*content_path
-         || !rcheevos_pl_marker_active(config_get_ptr()))
+         || !rcheevos_pl_marker_active(settings))
       return false;
    if (retro_atomic_load_acquire_int(&rcheevos_pl_shared.has_results))
-      rcheevos_pl_take_results();
-   return RHMAP_GET_STR(rcheevos_pl_shared.lookup, content_path) == 1;
+      rcheevos_pl_take_results(false);
+   return     rcheevos_pl_marker_on(settings)
+          && RHMAP_GET_STR(rcheevos_pl_shared.lookup, content_path) == 1;
 }
 
 bool rcheevos_playlist_menu_entry_marked(unsigned type, size_t entry_idx)
@@ -1099,6 +1181,7 @@ typedef struct
    uint8_t              *decided;  /* per record: its result is published */
    char                 *playlist_path;
    char                 *entries_file;
+   char                 *legacy_entries_file; /* the name before 2026-12-07 */
    char                 *consoles_dir;
    char                 *host;
    char                 *username;
@@ -1110,6 +1193,7 @@ typedef struct
    size_t                batch_count;
    int                   response_status[2];
    retro_atomic_int_t    http_done;
+   retro_atomic_int_t    stop;     /* set by the main thread (INV-5) */
    unsigned              files_hashed;
    unsigned              requests;
    unsigned              marked;
@@ -1120,6 +1204,7 @@ typedef struct
    char                  user_agent[256];
    bool                  cancelled;
    bool                  token_rejected;
+   bool                  legacy_loaded; /* old_records came from legacy_entries_file */
 } rcheevos_pl_scan_t;
 
 retro_atomic_int_t rcheevos_playlist_core_ran;
@@ -1169,12 +1254,19 @@ static void rcheevos_pl_publish(rcheevos_pl_scan_t *scan)
    rcheevos_pl_unlock();
 }
 
-static void rcheevos_pl_console_file(const rcheevos_pl_scan_t *scan,
-      uint32_t console_id, char *s, size_t len)
+/* The console's cache file, or NULL out of memory; free() it */
+static char *rcheevos_pl_console_file(const rcheevos_pl_scan_t *scan,
+      uint32_t console_id)
 {
    char name[32];
-   snprintf(name, sizeof(name), "%u.json", (unsigned)console_id);
-   fill_pathname_join_special(s, scan->consoles_dir, name, len);
+   size_t _len = strlen(scan->consoles_dir) + sizeof(name) + 2;
+   char *s     = (char*)malloc(_len);
+   if (s)
+   {
+      snprintf(name, sizeof(name), "%u.json", (unsigned)console_id);
+      fill_pathname_join_special(s, scan->consoles_dir, name, _len);
+   }
+   return s;
 }
 
 /* Loads a console's set from its cache file the first time an entry
@@ -1183,16 +1275,17 @@ static enum rcheevos_pl_set_state rcheevos_pl_set_state(
       rcheevos_pl_scan_t *scan, uint32_t console_id)
 {
    int64_t now, fail_time;
-   char file[PATH_MAX_LENGTH];
+   char *file;
 
    if (console_id >= PL_MARKER_MAX_CONSOLE)
       return PL_SET_UNAVAILABLE;
    if (scan->set_state[console_id] != PL_SET_UNKNOWN)
       return (enum rcheevos_pl_set_state)scan->set_state[console_id];
 
-   now = (int64_t)time(NULL);
-   rcheevos_pl_console_file(scan, console_id, file, sizeof(file));
-   if (rcheevos_playlist_set_load(file, scan->username,
+   now  = (int64_t)time(NULL);
+   file = rcheevos_pl_console_file(scan, console_id);
+   if (     file
+         && rcheevos_playlist_set_load(file, scan->username,
             &scan->sets[console_id]))
       scan->set_state[console_id] =
             (now - scan->sets[console_id].fetched < PL_MARKER_MAX_AGE
@@ -1200,6 +1293,7 @@ static enum rcheevos_pl_set_state rcheevos_pl_set_state(
             ? PL_SET_FRESH : PL_SET_STALE;
    else
       scan->set_state[console_id] = PL_SET_MISSING;
+   free(file);
 
    if (scan->set_state[console_id] != PL_SET_FRESH)
    {
@@ -1268,16 +1362,20 @@ static void rcheevos_pl_hash_entry(rcheevos_pl_scan_t *scan,
    rcheevos_pl_hash_t *hashes;
    rcheevos_pl_record_t *record;
    const char *delim;
-   char file[PATH_MAX_LENGTH];
+   char *file;
+   bool found;
 
    if (rcheevos_playlist_records_find(&scan->records, entry->path))
       return; /* listed twice */
 
-   strlcpy(file, entry->path, sizeof(file));
+   /* A "path#member" entry's size and time are its archive's */
+   if (!(file = strdup(entry->path)))
+      return;
    if ((delim = path_get_archive_delim(entry->path)))
       file[delim - entry->path] = '\0';
-   if (     (size = path_get_size(file)) < 0
-         || !path_get_mtime(file, &mtime))
+   found = (size = path_get_size(file)) >= 0 && path_get_mtime(file, &mtime);
+   free(file);
+   if (!found)
       return; /* missing: no record, so it is tried again next scan */
 
    record = rcheevos_playlist_records_find(&scan->old_records, entry->path);
@@ -1286,7 +1384,8 @@ static void rcheevos_pl_hash_entry(rcheevos_pl_scan_t *scan,
       if (!(hashes = (rcheevos_pl_hash_t*)malloc(
                   (record->count ? record->count : 1) * sizeof(*hashes))))
          return;
-      memcpy(hashes, record->hashes, record->count * sizeof(*hashes));
+      if (record->count)
+         memcpy(hashes, record->hashes, record->count * sizeof(*hashes));
       count = record->count;
    }
    else
@@ -1382,23 +1481,56 @@ static bool rcheevos_pl_send(rcheevos_pl_scan_t *scan)
    return true;
 }
 
-static void rcheevos_pl_fetch_failed(rcheevos_pl_scan_t *scan)
+/* No set is fetched for the current console this scan */
+static void rcheevos_pl_fetch_skipped(rcheevos_pl_scan_t *scan)
 {
    uint32_t console_id = scan->fetch_console;
-   rcheevos_pl_lock();
-   rcheevos_pl_shared.fail_time[console_id] = (int64_t)time(NULL);
-   rcheevos_pl_unlock();
    /* A stale set still marks this scan's entries */
    scan->set_state[console_id] =
          (scan->set_state[console_id] == PL_SET_STALE)
          ? PL_SET_FRESH : PL_SET_UNAVAILABLE;
 }
 
+static void rcheevos_pl_fetch_failed(rcheevos_pl_scan_t *scan)
+{
+   rcheevos_pl_lock();
+   rcheevos_pl_shared.fail_time[scan->fetch_console] = (int64_t)time(NULL);
+   rcheevos_pl_unlock();
+   rcheevos_pl_fetch_skipped(scan);
+}
+
+/* Whether what other scans found still allows the next request (§4.2):
+ * the token not refused, and no fetch of this console failed within
+ * PL_MARKER_RETRY_DELAY. Read before each request, as another scan may
+ * have learnt either since this one started. */
+static bool rcheevos_pl_may_send(rcheevos_pl_scan_t *scan)
+{
+   bool refused;
+   int64_t fail_time;
+   int64_t now = (int64_t)time(NULL);
+
+   rcheevos_pl_lock();
+   refused   = string_is_equal(rcheevos_pl_shared.bad_token, scan->token);
+   fail_time = rcheevos_pl_shared.fail_time[scan->fetch_console];
+   rcheevos_pl_unlock();
+   if (refused)
+   {
+      scan->token_rejected = true;
+      return false;
+   }
+   if (fail_time && now - fail_time < PL_MARKER_RETRY_DELAY)
+   {
+      rcheevos_pl_fetch_skipped(scan);
+      return false;
+   }
+   return true;
+}
+
 /* Both responses are in: builds and stores the console's set */
 static void rcheevos_pl_fetched(rcheevos_pl_scan_t *scan)
 {
    rcheevos_pl_set_t set;
-   char file[PATH_MAX_LENGTH];
+   char *file;
    uint32_t console_id = scan->fetch_console;
    int result          = rcheevos_playlist_marked_set_build(
          scan->response[0], scan->response_len[0], scan->response_status[0],
@@ -1410,8 +1542,9 @@ static void rcheevos_pl_fetched(rcheevos_pl_scan_t *scan)
       rcheevos_playlist_set_free(&scan->sets[console_id]);
       scan->sets[console_id]      = set;
       scan->set_state[console_id] = PL_SET_FRESH;
-      rcheevos_pl_console_file(scan, console_id, file, sizeof(file));
-      rcheevos_playlist_set_save(file, scan->username, &set);
+      if ((file = rcheevos_pl_console_file(scan, console_id)))
+         rcheevos_playlist_set_save(file, scan->username, &set);
+      free(file);
    }
    else if (result == RC_INVALID_CREDENTIALS || result == RC_EXPIRED_TOKEN)
    {
@@ -1480,6 +1613,11 @@ static void rcheevos_pl_fetch_step(rcheevos_pl_scan_t *scan)
       scan->cancelled = true;
       return;
    }
+   if (!rcheevos_pl_may_send(scan))
+   {
+      rcheevos_pl_free_responses(scan);
+      return;
+   }
    if (!rcheevos_pl_send(scan))
    {
       rcheevos_pl_fetch_failed(scan);
@@ -1508,6 +1646,7 @@ static void rcheevos_pl_scan_free(rcheevos_pl_scan_t *scan)
    free(scan->decided);
    free(scan->playlist_path);
    free(scan->entries_file);
+   free(scan->legacy_entries_file);
    free(scan->consoles_dir);
    free(scan->host);
    free(scan->username);
@@ -1520,8 +1659,12 @@ static void rcheevos_pl_scan_free(rcheevos_pl_scan_t *scan)
 static void rcheevos_pl_task_done(retro_task_t *task, void *task_data,
       void *user_data, const char *error)
 {
+   if (rcheevos_pl_shared.scans_running)
+      rcheevos_pl_shared.scans_running--;
+   /* Waits for another scan's publish rather than leave these results
+    * for a redraw RGUI may never make; drawing is not waiting here */
    if (retro_atomic_load_acquire_int(&rcheevos_pl_shared.has_results))
-      rcheevos_pl_take_results();
+      rcheevos_pl_take_results(true);
 #ifdef HAVE_MENU
    disp_get_ptr()->flags |= GFX_DISP_FLAG_FB_DIRTY;
 #endif
@@ -1556,6 +1699,7 @@ static void rcheevos_pl_finish(retro_task_t *task, rcheevos_pl_scan_t *scan)
    /* A changed file is rehashed and a removed entry shrinks the list:
     * otherwise the file on disk already says this */
    if (     scan->files_hashed
+         || scan->legacy_loaded
          || scan->records.count != scan->old_records.count)
       rcheevos_playlist_records_save(scan->entries_file, &scan->records);
    rcheevos_pl_publish(scan);
@@ -1579,7 +1723,8 @@ static void rcheevos_pl_task_handler(retro_task_t *task)
       task_set_flags(task, RETRO_TASK_FLG_FINISHED, true);
       return;
    }
-   if (task_get_flags(task) & RETRO_TASK_FLG_CANCELLED)
+   if (     (task_get_flags(task) & RETRO_TASK_FLG_CANCELLED)
+         || retro_atomic_load_acquire_int(&scan->stop))
       scan->cancelled = true;
 
    /* A request already sent finishes: its callback writes to the scan */
@@ -1596,9 +1741,11 @@ static void rcheevos_pl_task_handler(retro_task_t *task)
    switch (scan->step)
    {
       case PL_STEP_HASH:
-         if (scan->index == 0)
-            rcheevos_playlist_records_load(scan->entries_file,
-                  &scan->old_records);
+         if (     scan->index == 0
+               && !rcheevos_playlist_records_load(scan->entries_file,
+                  &scan->old_records))
+            scan->legacy_loaded = rcheevos_playlist_records_load(
+                  scan->legacy_entries_file, &scan->old_records);
          if (scan->index >= scan->count)
          {
             scan->step = PL_STEP_FETCH;
@@ -1637,6 +1784,44 @@ static void rcheevos_pl_task_handler(retro_task_t *task)
          rcheevos_pl_finish(task, scan);
          break;
    }
+}
+
+/* Stops every scan whose token is not user_data, or every scan when
+ * user_data is NULL. Finds nothing, so it visits every task. */
+static bool rcheevos_pl_stop_finder(retro_task_t *task, void *user_data)
+{
+   rcheevos_pl_scan_t *scan;
+   const char *token = (const char*)user_data;
+   if (     task
+         && task->handler == rcheevos_pl_task_handler
+         && (scan = (rcheevos_pl_scan_t*)task->state)
+         && (!token || !string_is_equal(scan->token, token)))
+      retro_atomic_store_release_int(&scan->stop, 1);
+   return false;
+}
+
+void rcheevos_playlist_marker_poll(void)
+{
+   task_finder_data_t find_data;
+   settings_t *settings;
+   bool on;
+
+   if (!rcheevos_pl_shared.scans_running)
+      return;
+   settings = config_get_ptr();
+   on       = rcheevos_pl_marker_on(settings);
+   if (on && string_is_equal(rcheevos_pl_shared.scan_token,
+            settings->arrays.cheevos_token))
+      return;
+   /* A §4.1 condition turned false, or the token changed or was
+    * refused: a running scan reads no further file and sends no
+    * further request (INV-5) */
+   find_data.func     = rcheevos_pl_stop_finder;
+   find_data.userdata = on ? settings->arrays.cheevos_token : NULL;
+   task_queue_find(&find_data);
+   if (on)
+      strlcpy(rcheevos_pl_shared.scan_token, settings->arrays.cheevos_token,
+            sizeof(rcheevos_pl_shared.scan_token));
 }
 
 /* ------------------------------------------------------------------ */
@@ -1684,19 +1869,34 @@ static char *rcheevos_pl_core_exts(playlist_t *playlist,
    return NULL;
 }
 
+/* §4.6: the image, music and video histories hold no games. The same
+ * test as menu_displaylist.c's is_media_history. */
+static bool rcheevos_pl_is_media_history(const char *path)
+{
+   static const char *suffixes[] = {
+      "_image_history.lpl", "_music_history.lpl", "_video_history.lpl" };
+   size_t i;
+   size_t _len = strlen(path);
+   for (i = 0; i < ARRAY_SIZE(suffixes); i++)
+      if (string_ends_with_size(path, suffixes[i], _len, strlen(suffixes[i])))
+         return true;
+   return false;
+}
+
 void rcheevos_playlist_marker_scan(playlist_t *playlist)
 {
-   size_t i, size;
+   size_t i, size, _len;
    task_finder_data_t find_data;
-   uint32_t playlist_console;
+   uint32_t playlist_console, path_crc;
    bool token_rejected;
    const char *playlist_path;
    const char *host;
+   char *dir;
+   char *file;
+   char *paths              = NULL; /* dir and file, off the stack */
    rcheevos_pl_scan_t *scan = NULL;
    retro_task_t *task       = NULL;
    settings_t *settings     = config_get_ptr();
-   char dir[PATH_MAX_LENGTH];
-   char file[PATH_MAX_LENGTH];
 
    /* Nothing is read, created or sent unless the feature is on (INV-5),
     * nor while content runs (INV-6) */
@@ -1705,6 +1905,7 @@ void rcheevos_playlist_marker_scan(playlist_t *playlist)
          || rcheevos_pl_content_running()
          || !(playlist_path = playlist_get_conf_path(playlist))
          || !*playlist_path
+         || rcheevos_pl_is_media_history(playlist_path)
          || !(size = playlist_get_size(playlist)))
       return;
 
@@ -1728,8 +1929,11 @@ void rcheevos_playlist_marker_scan(playlist_t *playlist)
          || !(scan->entries = (rcheevos_pl_entry_t*)calloc(size,
                sizeof(*scan->entries)))
          || !(scan->decided = (uint8_t*)calloc(size, sizeof(uint8_t)))
+         || !(paths = (char*)malloc(2 * PATH_MAX_LENGTH))
          || !(task = task_init()))
       goto error;
+   dir  = paths;
+   file = paths + PATH_MAX_LENGTH;
 
    playlist_console = rcheevos_pl_console_of(path_basename(playlist_path));
    for (i = 0; i < size; i++)
@@ -1754,15 +1958,25 @@ void rcheevos_playlist_marker_scan(playlist_t *playlist)
 
    /* <thumbnails>/cheevos/playlist/{consoles,entries}/, beside the badges */
    fill_pathname_join_special(file, settings->paths.directory_thumbnails,
-         "cheevos", sizeof(file));
-   fill_pathname_join_special(dir, file, "playlist", sizeof(dir));
-   fill_pathname_join_special(file, dir, "consoles", sizeof(file));
+         "cheevos", PATH_MAX_LENGTH);
+   fill_pathname_join_special(dir, file, "playlist", PATH_MAX_LENGTH);
+   fill_pathname_join_special(file, dir, "consoles", PATH_MAX_LENGTH);
    scan->consoles_dir = strdup(file);
-   fill_pathname_join_special(file, dir, "entries", sizeof(file));
+   fill_pathname_join_special(file, dir, "entries", PATH_MAX_LENGTH);
    fill_pathname_join_special(dir, file, path_basename(playlist_path),
-         sizeof(dir));
-   strlcat(dir, ".json", sizeof(dir));
+         PATH_MAX_LENGTH);
+   /* <playlist file name>.<CRC-32 of its full path>.json, so playlists
+    * of one name in different folders keep their own records (§4.5) */
+   path_crc = encoding_crc32(0, (const uint8_t*)playlist_path,
+         strlen(playlist_path));
+   _len     = strlen(dir);
+   snprintf(dir + _len, PATH_MAX_LENGTH - _len, ".%08x.json",
+         (unsigned)path_crc);
    scan->entries_file  = strdup(dir);
+   strlcpy(dir + _len, ".json", PATH_MAX_LENGTH - _len);
+   scan->legacy_entries_file = strdup(dir);
+   free(paths);
+   paths               = NULL;
    scan->playlist_path = strdup(playlist_path);
 
    host = settings->arrays.cheevos_custom_host;
@@ -1778,7 +1992,9 @@ void rcheevos_playlist_marker_scan(playlist_t *playlist)
    rcheevos_get_user_agent(get_rcheevos_locals(), scan->user_agent,
          sizeof(scan->user_agent));
    retro_atomic_int_init(&scan->http_done, 0);
-   if (     !scan->consoles_dir || !scan->entries_file || !scan->playlist_path
+   retro_atomic_int_init(&scan->stop, 0);
+   if (     !scan->consoles_dir || !scan->entries_file
+         || !scan->legacy_entries_file || !scan->playlist_path
          || !scan->host || !scan->username || !scan->token)
       goto error;
 
@@ -1789,10 +2005,16 @@ void rcheevos_playlist_marker_scan(playlist_t *playlist)
    task->flags   |= RETRO_TASK_FLG_MUTE;
    /* No content runs now (checked above): a set flag is from before */
    retro_atomic_store_release_int(&rcheevos_playlist_core_ran, 0);
+   /* Scans of an older token stop before this one records its own */
+   rcheevos_playlist_marker_poll();
+   strlcpy(rcheevos_pl_shared.scan_token, settings->arrays.cheevos_token,
+         sizeof(rcheevos_pl_shared.scan_token));
+   rcheevos_pl_shared.scans_running++;
    task_queue_push(task);
    return;
 
 error:
+   free(paths);
    free(task);
    rcheevos_pl_scan_free(scan);
 }

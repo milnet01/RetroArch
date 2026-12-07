@@ -169,6 +169,46 @@ static void test_entries_files(const char *dir)
    rcheevos_playlist_records_free(&records);
 }
 
+/* §4.5: a path's bytes are kept as they are (a legacy playlist can hold
+ * a Latin-1 name, which is not UTF-8), and a pair whose console id the
+ * reader refuses is not written, so the rest of the file still loads */
+static void test_entries_kept(const char *dir)
+{
+   char file[1024];
+   rcheevos_pl_records_t records, loaded;
+   rcheevos_pl_hash_t *hashes;
+   const rcheevos_pl_record_t *record = NULL;
+   const char *latin1 = "/roms/caf\xe9.md";
+
+   snprintf(file, sizeof(file), "%s/entries/kept.json", dir);
+   memset(&records, 0, sizeof(records));
+   rcheevos_playlist_records_add(&records, latin1, 10, 1, NULL, 0);
+   CHECK(rcheevos_playlist_records_save(file, &records)
+         && rcheevos_playlist_records_load(file, &loaded)
+         && rcheevos_playlist_records_find(&loaded, latin1),
+         "§4.5: a path that is not UTF-8 is kept byte for byte");
+   rcheevos_playlist_records_free(&loaded);
+   rcheevos_playlist_records_free(&records);
+
+   memset(&records, 0, sizeof(records));
+   hashes = (rcheevos_pl_hash_t*)calloc(3, sizeof(*hashes));
+   hashes[0].console_id = 1;
+   memcpy(hashes[0].hash, HASH_A, 33);
+   hashes[1].console_id = 200;
+   memcpy(hashes[1].hash, HASH_B, 33);
+   hashes[2].console_id = 0;
+   memcpy(hashes[2].hash, HASH_B, 33);
+   rcheevos_playlist_records_add(&records, "/roms/ids.md", 10, 1, hashes, 3);
+   CHECK(rcheevos_playlist_records_save(file, &records)
+         && rcheevos_playlist_records_load(file, &loaded)
+         && (record = rcheevos_playlist_records_find(&loaded, "/roms/ids.md"))
+         && record->count == 1 && record->hashes[0].console_id == 1
+         && !strcmp(record->hashes[0].hash, HASH_A),
+         "§4.5: console ids 0 and 200 are not written; the rest loads");
+   rcheevos_playlist_records_free(&loaded);
+   rcheevos_playlist_records_free(&records);
+}
+
 int main(int argc, char **argv)
 {
    if (argc < 2)
@@ -178,5 +218,6 @@ int main(int argc, char **argv)
    }
    test_console_files(argv[1]);
    test_entries_files(argv[1]);
+   test_entries_kept(argv[1]);
    return test_end("cache_test");
 }

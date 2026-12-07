@@ -3,16 +3,19 @@ include ../../sample_objdir.mk
 # cheevos/cheevos_playlist.c's fingerprinting, marked sets and cache
 # files, linked with the vendored rcheevos and libretro-common; the
 # frontend surface the file also reaches (settings, tasks, HTTP,
-# playlists) is stubbed in stubs.c and never called by these tests.
+# playlists) is stubbed in stubs.c, where those tests never call it, and
+# faked in scan_test.c, which drives the scan task by hand.
 #    make && make check
 REPO_ROOT := ../../..
 RC        := $(REPO_ROOT)/deps/rcheevos
 LRC       := $(REPO_ROOT)/libretro-common
 
-TESTS := hash_test marked_set_test cache_test
+# scan_test fakes the frontend itself; the others link stubs.c, whose
+# frontend stubs abort if called
+STUBBED := hash_test marked_set_test cache_test
+TESTS   := $(STUBBED) scan_test
 
-COMMON := stubs.c \
-   $(REPO_ROOT)/cheevos/cheevos_playlist.c \
+COMMON := $(REPO_ROOT)/cheevos/cheevos_playlist.c \
    $(RC)/src/rapi/rc_api_common.c \
    $(RC)/src/rapi/rc_api_info.c \
    $(RC)/src/rapi/rc_api_user.c \
@@ -77,8 +80,14 @@ endif
 
 all: $(TESTS)
 
-$(TESTS): %: %.o $(COMMON_OBJS)
+$(STUBBED): %: %.o stubs.o $(COMMON_OBJS)
 	$(CC) -o $@ $^ $(LDFLAGS)
+
+scan_test: %: %.o $(COMMON_OBJS)
+	$(CC) -o $@ $^ $(LDFLAGS)
+
+# hash_test fails one allocation on purpose (see __wrap_realloc there)
+hash_test: LDFLAGS += -Wl,--wrap=realloc
 
 %.o: %.c
 	$(CC) -c -o $@ $< $(CFLAGS)

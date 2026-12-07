@@ -87,6 +87,8 @@
 #include "../deps/rcheevos/include/rc_hash.h"
 #include "../deps/rcheevos/src/rc_libretro.h"
 
+#include "cheevos_playlist.h"
+
 /* Define this macro to prevent cheevos from being deactivated when they trigger. */
 #undef CHEEVOS_DONT_DEACTIVATE
 
@@ -1534,8 +1536,10 @@ static uint32_t rcheevos_rvz_get_console_id(const char* path)
 #endif
 
 /* Sets one iterator's readers as rcheevos_load() sets rc_hash's global
- * ones for a load, leaving the globals alone, so a background hash
- * (cheevos_playlist.c) does not race a game load */
+ * ones for a load, leaving the globals alone. rc_hash_initialize_iterator
+ * still copies the globals, so a background hash (cheevos_playlist.c)
+ * creates its iterator under rcheevos_playlist_hash_globals_lock(),
+ * which rcheevos_load() holds while it writes them. */
 uint32_t rcheevos_hash_set_callbacks(struct rc_hash_callbacks *callbacks,
       const char *path)
 {
@@ -2172,7 +2176,9 @@ bool rcheevos_load(const void *data)
    if (rcheevos_hardcore_active())
       rcheevos_enforce_hardcore_settings();
 
-   /* provide hooks for reading files */
+   /* provide hooks for reading files; a playlist scan's iterator copies
+    * them (rcheevos_hash_set_callbacks) */
+   rcheevos_playlist_hash_globals_lock();
    rc_hash_reset_cdreader_hooks();
 
 #if defined(HAVE_GFX_WIDGETS)
@@ -2210,6 +2216,7 @@ bool rcheevos_load(const void *data)
          rcheevos_ciso_filereader_init();
       else
          rc_hash_init_custom_filereader(NULL);
+      rcheevos_playlist_hash_globals_unlock();
 
       {
 #ifdef HAVE_THREADS

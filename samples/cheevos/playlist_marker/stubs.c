@@ -22,14 +22,32 @@
 #define NOT_CALLED(name) \
    do { fprintf(stderr, "stub %s called\n", name); abort(); } while (0)
 
-/* The production version (cheevos.c) also installs the RVZ, CISO and
- * CHD readers; for the plain files and buffers these tests hash,
- * rc_hash's own reader reads the same bytes */
+static void *stub_file_open(const char *path) { return fopen(path, "rb"); }
+static void stub_file_seek(void *handle, int64_t offset, int origin)
+{
+   fseek((FILE*)handle, (long)offset, origin);
+}
+static int64_t stub_file_tell(void *handle) { return ftell((FILE*)handle); }
+static size_t stub_file_read(void *handle, void *buffer, size_t len)
+{
+   return fread(buffer, 1, len, (FILE*)handle);
+}
+static void stub_file_close(void *handle) { fclose((FILE*)handle); }
+
+/* Like the production version (cheevos.c), sets the iterator's own file
+ * and CD readers, whatever rc_hash's global ones are. That one also
+ * installs the RVZ, CISO and CHD readers; for the plain files and
+ * buffers these tests hash, a stdio reader reads the same bytes. */
 uint32_t rcheevos_hash_set_callbacks(struct rc_hash_callbacks *callbacks,
       const char *path)
 {
-   (void)callbacks;
    (void)path;
+   rc_hash_get_default_cdreader(&callbacks->cdreader);
+   callbacks->filereader.open  = stub_file_open;
+   callbacks->filereader.seek  = stub_file_seek;
+   callbacks->filereader.tell  = stub_file_tell;
+   callbacks->filereader.read  = stub_file_read;
+   callbacks->filereader.close = stub_file_close;
    return RC_CONSOLE_UNKNOWN;
 }
 

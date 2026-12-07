@@ -80,6 +80,28 @@ static void write_zip(const char *path, const char **names,
    free(zip);
 }
 
+/* hash_test links with -Wl,--wrap=realloc. When armed, the first
+ * allocation of a hash list (realloc(NULL, 4 hashes), in
+ * rcheevos_pl_hashes_add) fails, as it would out of memory. */
+static int fail_hash_list_alloc;
+void *__real_realloc(void *ptr, size_t size);
+void *__wrap_realloc(void *ptr, size_t size)
+{
+   if (     fail_hash_list_alloc
+         && !ptr
+         && size == 4 * sizeof(rcheevos_pl_hash_t))
+      return NULL;
+   return __real_realloc(ptr, size);
+}
+
+/* A file reader that opens nothing, as a CISO or RVZ reader opens no
+ * text file */
+static void *broken_open(const char *path)
+{
+   (void)path;
+   return NULL;
+}
+
 static int has_pair(const rcheevos_pl_hash_t *hashes, unsigned count,
       uint32_t console_id, const char *hash)
 {
@@ -169,6 +191,35 @@ int main(int argc, char **argv)
    CHECK(!rcheevos_playlist_hash_content(missing, md, NULL, &hashes, &count)
          && count == 0 && hashes == NULL,
          "a missing file is unreadable, with no hashes");
+
+   /* A hash lost to out of memory: no record, so the entry is tried
+    * again on the next scan rather than cached unmarked */
+   fail_hash_list_alloc = 1;
+   hashes = NULL;
+   CHECK(!rcheevos_playlist_hash_content(rom_path, md, NULL, &hashes, &count)
+         && count == 0 && hashes == NULL,
+         "a hash that cannot be stored makes the file unreadable this time");
+   fail_hash_list_alloc = 0;
+   free(hashes);
+
+   /* A game load leaves its file reader as rc_hash's global one. A
+    * scan's .m3u is still read with the iterator's own readers: rc_hash
+    * reads the .m3u on the first rc_hash_iterate, after they are set. */
+   {
+      char m3u_path[1100];
+      struct rc_hash_filereader broken;
+      memset(&broken, 0, sizeof(broken));
+      broken.open = broken_open;
+      snprintf(m3u_path, sizeof(m3u_path), "%s/game.m3u", argv[1]);
+      test_write_str(m3u_path, "game.md\n");
+      rc_hash_init_custom_filereader(&broken);
+      CHECK(rcheevos_playlist_hash_content(m3u_path, md, NULL, &hashes, &count)
+            && count == 1 && has_pair(hashes, count, RC_CONSOLE_MEGA_DRIVE, expected),
+            "INV-1: an .m3u is read with the scan's readers, not a load's global one");
+      rc_hash_init_custom_filereader(NULL);
+      free(hashes);
+      remove(m3u_path);
+   }
 
    remove(zip_path);
    remove(rom_path);

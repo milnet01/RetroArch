@@ -38,6 +38,17 @@ RETRO_BEGIN_DECLS
  * content is running. Main thread only. */
 void rcheevos_playlist_marker_scan(playlist_t *playlist);
 
+/* Called by the main loop once per frame. Cancels a running scan once
+ * a condition rcheevos_playlist_marker_scan() checks has turned false,
+ * or the login token has changed. Main thread only. */
+void rcheevos_playlist_marker_poll(void);
+
+/* Held by rcheevos_load() while it writes rc_hash's global readers,
+ * which rc_hash_initialize_iterator copies; a scan creates its
+ * iterators under it. Main thread or scan task. */
+void rcheevos_playlist_hash_globals_lock(void);
+void rcheevos_playlist_hash_globals_unlock(void);
+
 /* Set to 1 by the main loop on each frame the core runs; a scan clears
  * it when it starts. The scan task stops when it sees it set, and reads
  * it instead of the runloop's flags, which the main thread writes. */
