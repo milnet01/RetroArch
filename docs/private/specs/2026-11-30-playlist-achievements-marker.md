@@ -96,8 +96,9 @@ The `rc_client` and its login are not used or touched.
 
 A console's set is fetched when an entry of that console needs it and the
 stored set is missing or older than 7 days. A failed fetch is retried no
-sooner than 10 minutes later. A progress response that refuses the token
-stops the feature until `cheevos_token` changes; rcheevos reads no error code
+sooner than 10 minutes later, by any scan. A progress response that refuses the token
+stops the feature until `cheevos_token` changes: no scan sends another
+request with it, and no marker is drawn. rcheevos reads no error code
 for this request, so the refusal is the server's HTTP 401.
 
 ### 4.3 The console of an entry
@@ -126,6 +127,8 @@ The fingerprint must be the one a game load computes (INV-1).
   (file reader on `intfstream_*` except for the disc formats below, CD reader matching
   `rc_hash_handle_cd_open_track`). The global hooks
   `rc_hash_reset_cdreader_hooks` installs are not changed.
+  `rc_hash_initialize_iterator` still copies them, so the task creates an
+  iterator under a lock that `rcheevos_load` holds while it writes them.
 - **Arcade** (console `RC_CONSOLE_ARCADE`): path only. rcheevos hashes the file
   name, so no file is read.
 - **Archive on a non-arcade or unmapped console** (`.zip`, `.7z`, or a `path#member`
@@ -155,7 +158,7 @@ consoles/<console_id>.json
   {"version":1, "fetched":<unix seconds>, "user":"<username>",
    "hashes":["<md5>", ...]}                 # the marked set only
 
-entries/<playlist file name>.json
+entries/<playlist file name>.<CRC-32 of the playlist's full path, 8 hex digits>.json
   {"version":1, "entries":{
      "<content path>": {"size":<bytes>, "mtime":<unix seconds>,
                         "hashes":[[<console_id>,"<md5>"], ...]}}}
@@ -164,14 +167,18 @@ entries/<playlist file name>.json
 An entry's cached hashes are reused while `size` and `mtime` match the file.
 An unreadable file, an unknown `version` or a different `user` (for console
 files) is ignored and rebuilt. Written with `rjsonwriter`, read with `rjson`
-(libretro-common). On each scan, entries no longer in the playlist are
-dropped from its entries file.
+(libretro-common), which keeps a path's bytes as they are, valid UTF-8 or
+not. A pair whose console id is 0 or above 127 is not written. On each
+scan, entries no longer in the playlist are dropped from its entries file.
 
 ### 4.6 The background task
 
 `menu_displaylist_parse_playlist` (`menu/menu_displaylist.c`) calls a new
 `rcheevos_playlist_marker_scan(playlist_t*)` when §4.1 holds and no content
-is running (INV-6). It pushes one
+is running (INV-6). Every playlist counts except the image, music and
+video histories, whose file names end `_image_history.lpl`,
+`_music_history.lpl` and `_video_history.lpl`: they hold no games (user,
+2026-12-07). It pushes one
 task per playlist path; a task already queued for that path is not duplicated
 (finder on the handler, as `task_push_pl_thumbnail_download` does). The task
 (pattern: `tasks/task_pl_thumbnail_download.c`):
@@ -183,7 +190,9 @@ task per playlist path; a task already queued for that path is not duplicated
    end.
 
 Before each entry and each request the task checks for running content, and
-cancels itself if there is any. It resumes from the
+cancels itself if there is any. A scan already running also stops when a
+§4.1 condition turns false or the token changes (user, 2026-12-07): the main
+thread cancels it on its next frame. It resumes from the
 cache next time a playlist opens.
 
 ### 4.7 Drawing
@@ -254,12 +263,18 @@ ends. No menu list rebuild is requested, so the cursor never moves
   compared wrongly so every entry looks changed.
 
 - **INV-5** — With any §4.1 condition false, no task is pushed, no file is
-  read, no request is sent and no marker is drawn.
+  read, no request is sent and no marker is drawn. A scan already running
+  reads no further file and sends no further request once the main thread
+  has seen the change; an entry or request already started finishes.
   *Test:* the INV-4 run with `cheevos_enable = "false"`, and again with an
   empty `cheevos_token`: the log has no marker-scan line, and
   `cheevos/playlist/` is not created.
+  `samples/cheevos/playlist_marker/scan_test.c`: the marker setting turned
+  off after a scan's first entry; the scan hashes no further entry and sends
+  no request.
   *Breaks when:* `rcheevos_playlist_marker_scan` is called without the §4.1
-  check, or the draw path shows stale results after the setting is turned off.
+  check, a running scan is not cancelled when a condition turns false, or
+  the draw path shows stale results after the setting is turned off.
 
 - **INV-6** — No entry starts hashing and no request is sent while content
   is running. An entry or request already started finishes.
@@ -308,7 +323,8 @@ paths.
 ## 7. Tests
 
 - `samples/cheevos/playlist_marker/` (new): `hash_test.c` (INV-1),
-  `marked_set_test.c` (INV-2), `cache_test.c` (INV-9). They compile
+  `marked_set_test.c` (INV-2), `cache_test.c` (INV-9), `scan_test.c`
+  (INV-5 for a running scan, and §4.6's history lists). They compile
   `cheevos/cheevos_playlist.c` with the vendored rcheevos and libretro-common,
   stubbing the task and HTTP layers. Each must be seen failing against a copy
   with the rule it isolates removed.
@@ -357,13 +373,13 @@ paths.
 | INV-2 | `samples/cheevos/playlist_marker/marked_set_test.c` |
 | INV-3 | the §5 grep, run by hand |
 | INV-4 | headless run, by hand |
-| INV-5 | headless run, by hand |
+| INV-5 | headless run, by hand; a running scan: `samples/cheevos/playlist_marker/scan_test.c` |
 | INV-6 | **nothing** automatic — manual run only |
 | INV-7 | **nothing** automatic — code review and a TSan run by hand |
 | INV-8 | headless run, by hand |
 | INV-9 | `samples/cheevos/playlist_marker/cache_test.c` |
 
-The three unit tests run in `.github/workflows/Linux-samples-gfx.yml`, which
+The unit tests run in `.github/workflows/Linux-samples-gfx.yml`, which
 `local-CI.sh` runs.
 
 ## 11. Cross-doc impact
@@ -391,7 +407,8 @@ Rows live in `../reviews/2026-11-30-playlist-achievements-marker-loop-log.md`.
 ## 14. Migration / compatibility
 
 New files only, versioned at 1; an unknown version is discarded and rebuilt
-(INV-9). Playlists are untouched (INV-8). Builds without `HAVE_CHEEVOS` are
+(INV-9). An entries file named as before 2026-12-07,
+`entries/<playlist file name>.json`, is read when the new one is missing. Playlists are untouched (INV-8). Builds without `HAVE_CHEEVOS` are
 unchanged.
 
 ## 15. Open questions
