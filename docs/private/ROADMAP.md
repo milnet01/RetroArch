@@ -274,6 +274,8 @@ Tool gaps: clang-tidy + clazy not run (no `compile_commands.json` — install `b
   literal phase lengths, paced_settings_run name). Proof rerun: loaded
   0 held; no-op fastforward_end fails all three fast-forward lanes.
   Next: upstream PR on the user's approval.
+  2026-12-07: opened upstream as #20266
+  (pr/pipeline-clocked-ff-exit-host, a0c1704f4c, user-approved).
   **Layman:** An audio timing test fails the push check when the computer is busy, even though nothing is wrong with the code.
   Kind: test.
   Source: gate-failure-2026-11-15.
@@ -2010,6 +2012,8 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   2026-12-07: opened #20265, RETR-0087's test and comment fixes in
   bsv_movie_load_checkpoint (pr/replay-loader-comments; merges clean
   with #20251).
+  2026-12-07: opened #20266, RETR-0072's ff_exit host-wait fix in
+  pipeline_clocked_test (pr/pipeline-clocked-ff-exit-host).
   **Layman:** Many fork fixes would help the official project too; sending them upstream shrinks the gap we have to maintain.
   Kind: chore.
 
