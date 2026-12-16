@@ -479,6 +479,13 @@ Tool gaps: clang-tidy + clazy not run (no `compile_commands.json` — install `b
   local-CI.sh; whole-tree jobs keep the exact-tree key. Never reuse a
   failure. Waiting-on: claude-config (local-gate.md 7.1; asked
   2026-12-16, message 3193).
+  2026-12-16: unblocked. claude-config (CFG-0998): the user approved it;
+  local-gate.md 7.1 now allows a job to reuse its pass when no file it
+  reads changed (c533f12). Key: generated paths list + workflow file +
+  local-CI.sh + host facts; whole-tree jobs keep the exact-tree key;
+  never reuse a failure; print each reused job's run and commit; counts
+  as a full run, no ANTS_GATE_SKIPPED. A release push runs every job on
+  its exact tree. Build after the 5011f12391 push lands.
   **Layman:** After a small fix, the pre-push check would re-run only the checks that read the changed files, not all of them.
   Kind: perf.
   Source: user-request-2026-12-16.
