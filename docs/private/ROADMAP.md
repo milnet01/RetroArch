@@ -1,6 +1,6 @@
 <!-- ants-roadmap-format: 1 -->
 <!-- Generated from the Ants Terminal roadmap store. Edit it with roadmap_log; hand edits are discarded by the next write. -->
-<!-- ants-roadmap-id-high-water: RETR=93 RETR#S=160 -->
+<!-- ants-roadmap-id-high-water: RETR=96 RETR#S=160 -->
 
 # RetroArch Fork — Roadmap
 
@@ -468,6 +468,43 @@ Tool gaps: clang-tidy + clazy not run (no `compile_commands.json` — install `b
   Kind: chore.
   Source: upstream-merge-2026-12-16.
   Lanes: menu.
+
+- 📋 [RETR-0094] **Gate: reuse a job's pass while the files it reads are unchanged, not only on an identical tree.**
+  Measured 2026-12-16 (weekly-merge gate, 1f7fb5812e): 9 jobs in 41 min;
+  samples-tasks 4.5, samples-tasks-http 8.5, common-samples codecs 7.7,
+  formats 6.2, core 6.9; c89 3, config-fuzz 1.1, linux-i686 1.6,
+  headless-i686 1. Every fix commit after a failure reruns all 9.
+  Proposal: key a workflow job's pass on its workflow's generated
+  on.push.paths list (tools/ci_paths.py), the workflow file and
+  local-CI.sh; whole-tree jobs keep the exact-tree key. Never reuse a
+  failure. Waiting-on: claude-config (local-gate.md 7.1; asked
+  2026-12-16, message 3193).
+  **Layman:** After a small fix, the pre-push check would re-run only the checks that read the changed files, not all of them.
+  Kind: perf.
+  Source: user-request-2026-12-16.
+  Lanes: local-CI.
+
+- 📋 [RETR-0095] **Gate: a retry runs the jobs that failed last time first, and stops at the first failure.**
+  A gate after a failed one on the same branch runs the previously
+  failed jobs before the rest and stops at the first failure; a clean
+  run still runs everything. On 2026-12-16 a samples-tasks failure was
+  reported only after 41 minutes. Independent of the reuse item above.
+  **Layman:** When a fix doesn't work, the pre-push check would say so in minutes rather than after the whole run.
+  Kind: perf.
+  Source: user-request-2026-12-16.
+  Lanes: local-CI.
+
+- 📋 [RETR-0096] **Upstream PR: pl_thumbnail_wait_test lane batched fails under TSan or host load.**
+  Upstream test (d96bd1e12f) steps task_queue_check() back to back; the
+  shared window grants 4 ms per 16.7 ms of wall time, so once a step
+  spends it, the rest of the period goes one entry a step: 202-394 steps
+  against a bound of 200. Fixed on local/fixes-2026-09 in 41b8f19537
+  (a frame apart; TSan 2/6 red before, 10/10 green after). Cut pr/* from
+  upstream master, readability review, then ask the user before opening.
+  **Layman:** A new upstream test fails at random on busy or slow builds; our fix makes it reliable for libretro's CI too.
+  Kind: fix.
+  Source: user-request-2026-12-16.
+  Lanes: tasks, upstream.
 
 ### Spec-needed
 
