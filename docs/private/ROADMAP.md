@@ -1,6 +1,6 @@
 <!-- ants-roadmap-format: 1 -->
 <!-- Generated from the Ants Terminal roadmap store. Edit it with roadmap_log; hand edits are discarded by the next write. -->
-<!-- ants-roadmap-id-high-water: RETR=91 RETR#S=160 -->
+<!-- ants-roadmap-id-high-water: RETR=93 RETR#S=160 -->
 
 # RetroArch Fork — Roadmap
 
@@ -245,7 +245,7 @@ Tool gaps: clang-tidy + clazy not run (no `compile_commands.json` — install `b
   **Layman:** A small unsafe step in borrowed JSON-reading code; it has to be fixed in the original project, not here.
   Kind: audit-fix.
 
-- 🚧 [RETR-0072] **pipeline_clocked_test fails the TSan gate intermittently under host load; failing lane not yet named.**
+- ✅ [RETR-0072] **pipeline_clocked_test fails the TSan gate intermittently under host load; failing lane not yet named.**
   The push of ff002ee15a (2026-11-15, load ~10) failed only on Linux-tsan-samples: pipeline_clocked_test exited 1. The stall case is not the cause: its log tail shows six host stalls, then "ok: the pipe primed again after the stall", and an all-stall run is already inconclusive, not a failure. The failing FAIL: line came earlier and was cut off, because tools/tsan-samples.sh prints only the last 8 lines of a non-TSan failure. A rerun under TSan at the same load passed (rc=0), so the failure is intermittent; the paced or ff-exit lanes are the candidates.
   tools/tsan-samples.sh exists upstream, so it stays unchanged. Next: on the next failure, rerun the test from the gate's kept log directory, or run it under TSan in a loop and grep "FAIL:", to name the lane.
   Meanwhile the push job waits until the 1- and 5-minute load are both under 5.
@@ -276,6 +276,8 @@ Tool gaps: clang-tidy + clazy not run (no `compile_commands.json` — install `b
   Next: upstream PR on the user's approval.
   2026-12-07: opened upstream as #20266
   (pr/pipeline-clocked-ff-exit-host, a0c1704f4c, user-approved).
+  2026-12-11: #20266 merged upstream as e854039e95. In the fork by the
+  2026-12-16 upstream merge (1f7fb5812e).
   **Layman:** An audio timing test fails the push check when the computer is busy, even though nothing is wrong with the code.
   Kind: test.
   Source: gate-failure-2026-11-15.
@@ -442,6 +444,30 @@ Tool gaps: clang-tidy + clazy not run (no `compile_commands.json` — install `b
   **Layman:** Another part of the same audio timing test can fail when the computer is busy.
   Kind: test.
   Source: retr0072-loop-2026-12-07.
+
+- 📋 [RETR-0092] **Upstream PR #20251's fix is already in upstream's code; reduce it to its tests or close it.**
+  Upstream's 47f1068b00 clears cur_save_valid on every raw checkpoint
+  load, the fix #20251 (e96fe95940) carries; the 2026-12-16 merge took
+  upstream's version. #20251's test lane statestream_cur_save is not
+  upstream. Rebase #20251 to the tests alone, or close it. With it, reword
+  lane_checkpoint's "And an intact one still loads, in place." comment
+  (held back from RETR-0087).
+  **Layman:** Upstream fixed the same replay bug its own way, so our pending fix for it needs trimming to just its tests.
+  Kind: chore.
+  Source: upstream-merge-2026-12-16.
+  Lanes: replay.
+
+- 📋 [RETR-0093] **Download marker: take upstream's one-folder read into menu_content_downloads_mark, and rebase PR #19992.**
+  Upstream's bf38143786 marks downloaded Content Downloader files from
+  one read of the folder (menu_displaylist_mark_downloaded). The
+  2026-12-16 merge (1f7fb5812e) kept the fork's
+  menu_content_downloads_mark (archives recorded in .downloaded) and
+  removed upstream's marker, now unused. Port the one-folder read into
+  menu_content_downloads_mark, then rebase #19992, which now conflicts.
+  **Layman:** The [#] marker for downloaded files should use upstream's faster check while keeping our fix for extracted archives.
+  Kind: chore.
+  Source: upstream-merge-2026-12-16.
+  Lanes: menu.
 
 ### Spec-needed
 
@@ -3763,7 +3789,7 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   Kind: fix.
   Source: gate-failure-2026-12-03.
 
-- 🚧 [RETR-0087] **LOW — Upstream replay loader: a test case never reaches the decoder it claims to test, and three comments are out of date.**
+- ✅ [RETR-0087] **LOW — Upstream replay loader: a test case never reaches the decoder it claims to test, and three comments are out of date.**
   Readability lane before #20251 (2026-12-05), on upstream master's lines, not the PR's. Lane return: docs/private/reviews/2026-12-05-findings/readability-pr-replay-checkpoint-state-lane-1.md.
   HIGH Q4 (confirmed by reading): bsv_replay_init_test lane_checkpoint, "A 16-byte state whose stored data really does decode to 4096": raw encoding with size 16 and encoded 4096 is refused by the size check, so the over-long zstd decode path it names is never run.
   MEDIUM Q4: the exit comment "Every buffer here is cur_save or a scratch buffer" misses bytes lent by the stream; the in-place-decompression TODO predates lent buffers.
@@ -3788,6 +3814,11 @@ Forward-looking workstreams surfaced while reviewing the 88-bundle audit history
   Next: open the upstream PR once the user approves.
   2026-12-07: opened upstream as #20265 (pr/replay-loader-comments,
   6636998b7a, user-approved).
+  2026-12-07: #20265 merged upstream as 2e652d0cde, with the
+  maintainer's follow-up 77048c5b1d (the fixture helper returns NULL on
+  failure; the cur_save_valid comment covers recording). In the fork by
+  the 2026-12-16 upstream merge (1f7fb5812e). The held-back
+  lane_checkpoint comment reword moves to RETR-0092.
   Kind: review-fix.
   Source: review-readability-2026-12-05.
 
