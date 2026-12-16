@@ -501,6 +501,13 @@ Tool gaps: clang-tidy + clazy not run (no `compile_commands.json` — install `b
   against a bound of 200. Fixed on local/fixes-2026-09 in 41b8f19537
   (a frame apart; TSan 2/6 red before, 10/10 green after). Cut pr/* from
   upstream master, readability review, then ask the user before opening.
+  2026-12-16: opened upstream as #20337 (pr/thumbnail-wait-frame-steps,
+  45a1736739). Pre-PR readability lane: two findings on the PR's lines
+  (what step count to expect, why the 1000-step cap) fixed in the PR's
+  comment; one on upstream's existing name stub_thumbnails_resolve left
+  out of scope. Lane record in
+  docs/private/reviews/2026-12-16-findings/. The fork's 41b8f19537 has
+  the older comment; the next upstream merge brings the PR's.
   **Layman:** A new upstream test fails at random on busy or slow builds; our fix makes it reliable for libretro's CI too.
   Kind: fix.
   Source: user-request-2026-12-16.
