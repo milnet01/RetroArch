@@ -1,6 +1,6 @@
 <!-- ants-roadmap-format: 1 -->
 <!-- Generated from the Ants Terminal roadmap store. Edit it with roadmap_log; hand edits are discarded by the next write. -->
-<!-- ants-roadmap-id-high-water: RETR=96 RETR#S=160 -->
+<!-- ants-roadmap-id-high-water: RETR=97 RETR#S=160 -->
 
 # RetroArch Fork — Roadmap
 
@@ -519,6 +519,20 @@ Tool gaps: clang-tidy + clazy not run (no `compile_commands.json` — install `b
   Kind: fix.
   Source: user-request-2026-12-16.
   Lanes: tasks, upstream.
+
+- 📋 [RETR-0097] **Upstream link failure: video_processor_v4l2 with libv4l-dev in Linux-menu-media's C89 build.**
+  With libv4l-dev installed, Linux-menu-media.yml's audio-track-menus
+  'Build shipping frontend' (./configure ... then make C89_BUILD=1) fails to
+  link: video_processor_v4l2.o, undefined retro_eventcount_commit_wait and
+  cancel_wait (522f0e632f, 2026-12-13, made the core wait on an
+  eventcount). Seen on upstream a926566e09 and on 5be8fc9195. GitHub's run
+  installs no libv4l-dev, so it never builds this. The act image now
+  leaves libv4l-dev out (c72d424559). Find which retro_eventcount.c
+  branch drops the two functions in this build; if upstream's, open a PR.
+  **Layman:** Upstream's video-capture core fails to build in one configuration; find why, and offer libretro a fix if it is theirs.
+  Kind: investigate.
+  Source: gate-2026-12-16.
+  Lanes: build, upstream.
 
 ### Spec-needed
 
