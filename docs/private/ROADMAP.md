@@ -501,7 +501,7 @@ Tool gaps: clang-tidy + clazy not run (no `compile_commands.json` — install `b
   Source: user-request-2026-12-16.
   Lanes: local-CI.
 
-- 📋 [RETR-0096] **Upstream PR: pl_thumbnail_wait_test lane batched fails under TSan or host load.**
+- ✅ [RETR-0096] **Upstream PR: pl_thumbnail_wait_test lane batched fails under TSan or host load.**
   Upstream test (d96bd1e12f) steps task_queue_check() back to back; the
   shared window grants 4 ms per 16.7 ms of wall time, so once a step
   spends it, the rest of the period goes one entry a step: 202-394 steps
@@ -515,6 +515,8 @@ Tool gaps: clang-tidy + clazy not run (no `compile_commands.json` — install `b
   out of scope. Lane record in
   docs/private/reviews/2026-12-16-findings/. The fork's 41b8f19537 has
   the older comment; the next upstream merge brings the PR's.
+  2026-12-22: #20337 merged upstream on 2026-12-18; the review
+  lane record is removed (git history keeps it).
   **Layman:** A new upstream test fails at random on busy or slow builds; our fix makes it reliable for libretro's CI too.
   Kind: fix.
   Source: user-request-2026-12-16.
