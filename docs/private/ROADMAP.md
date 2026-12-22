@@ -522,7 +522,7 @@ Tool gaps: clang-tidy + clazy not run (no `compile_commands.json` — install `b
   Source: user-request-2026-12-16.
   Lanes: tasks, upstream.
 
-- 📋 [RETR-0097] **Upstream link failure: video_processor_v4l2 with libv4l-dev in Linux-menu-media's C89 build.**
+- ✅ [RETR-0097] **Upstream link failure: video_processor_v4l2 with libv4l-dev in Linux-menu-media's C89 build.**
   With libv4l-dev installed, Linux-menu-media.yml's audio-track-menus
   'Build shipping frontend' (./configure ... then make C89_BUILD=1) fails to
   link: video_processor_v4l2.o, undefined retro_eventcount_commit_wait and
@@ -531,6 +531,11 @@ Tool gaps: clang-tidy + clazy not run (no `compile_commands.json` — install `b
   installs no libv4l-dev, so it never builds this. The act image now
   leaves libv4l-dev out (c72d424559). Find which retro_eventcount.c
   branch drops the two functions in this build; if upstream's, open a PR.
+  2026-12-22: fixed upstream by 18f986cfcb (2026-12-16), so no PR.
+  Makefile.common linked retro_eventcount.o only with HAVE_THREADS; it
+  now links it for the video processor's ALSA capture without threads
+  too. The merge 9441507438 brings it, and audio-track-menus, which now
+  configures ALSA and V4L2 itself, passes on that merge.
   **Layman:** Upstream's video-capture core fails to build in one configuration; find why, and offer libretro a fix if it is theirs.
   Kind: investigate.
   Source: gate-2026-12-16.
