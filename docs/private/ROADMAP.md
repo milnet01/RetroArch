@@ -445,13 +445,16 @@ Tool gaps: clang-tidy + clazy not run (no `compile_commands.json` — install `b
   Kind: test.
   Source: retr0072-loop-2026-12-07.
 
-- 📋 [RETR-0092] **Upstream PR #20251's fix is already in upstream's code; reduce it to its tests or close it.**
+- ✅ [RETR-0092] **Upstream PR #20251's fix is already in upstream's code; reduce it to its tests or close it.**
   Upstream's 47f1068b00 clears cur_save_valid on every raw checkpoint
   load, the fix #20251 (e96fe95940) carries; the 2026-12-16 merge took
   upstream's version. #20251's test lane statestream_cur_save is not
   upstream. Rebase #20251 to the tests alone, or close it. With it, reword
   lane_checkpoint's "And an intact one still loads, in place." comment
   (held back from RETR-0087).
+  2026-12-22: PR #20251 is reduced to its tests (7cdc68ccde), rebased
+  and retitled; it is open upstream. The lane_checkpoint comment is
+  reworded in it.
   **Layman:** Upstream fixed the same replay bug its own way, so our pending fix for it needs trimming to just its tests.
   Kind: chore.
   Source: upstream-merge-2026-12-16.
